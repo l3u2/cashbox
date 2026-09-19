@@ -1,0 +1,137 @@
+"""Tests for the private SDK adapter boundary."""
+
+from __future__ import annotations
+
+from datetime import date
+
+import pytest
+
+from amazingdata_service.core.config import Settings
+from amazingdata_service.sdk.ports import KlineQuery
+from tests.fakes.amazingdata_module import FakeAmazingDataModule
+
+
+@pytest.fixture
+def settings_factory():
+    def factory(**overrides: object) -> Settings:
+        values: dict[str, object] = {
+            "username": "account-value",
+            "password": "password-value",
+            "endpoints": "primary.invalid:8600",
+        }
+        values.update(overrides)
+        return Settings(_env_file=None, **values)
+
+    return factory
+
+
+def test_connect_tries_endpoints_in_order_without_exposing_addresses(settings_factory) -> None:
+    from amazingdata_service.sdk.real import RealAmazingDataGateway
+
+    module = FakeAmazingDataModule(login_failures=1)
+    gateway = RealAmazingDataGateway(
+        settings_factory(endpoints="primary.invalid:8600,backup.invalid:8600"),
+        module_loader=lambda: module,
+    )
+
+    status = gateway.connect()
+
+    assert [call["host"] for call in module.login_calls] == ["primary.invalid", "backup.invalid"]
+    assert status.logged_in is True
+    assert status.endpoint_index == 1
+    assert "backup.invalid" not in repr(status)
+
+
+def test_constructor_does_not_load_private_sdk(settings_factory) -> None:
+    from amazingdata_service.sdk.real import RealAmazingDataGateway
+
+    loaded = False
+
+    def loader() -> object:
+        nonlocal loaded
+        loaded = True
+        raise AssertionError("must stay lazy")
+
+    RealAmazingDataGateway(settings_factory(), module_loader=loader)
+
+    assert loaded is False
+
+
+def test_default_loader_imports_private_sdk_only_during_connect(
+    monkeypatch, settings_factory
+) -> None:
+    import importlib
+
+    from amazingdata_service.sdk.real import RealAmazingDataGateway
+
+    module = FakeAmazingDataModule()
+    imported: list[str] = []
+
+    def import_module(name: str) -> FakeAmazingDataModule:
+        imported.append(name)
+        return module
+
+    monkeypatch.setattr(importlib, "import_module", import_module)
+    gateway = RealAmazingDataGateway(settings_factory())
+
+    assert imported == []
+    gateway.connect()
+    assert imported == ["AmazingData"]
+
+
+def test_all_login_failures_raise_a_generic_authentication_error(settings_factory) -> None:
+    from amazingdata_service.core.errors import SdkAuthenticationError
+    from amazingdata_service.sdk.real import RealAmazingDataGateway
+
+    gateway = RealAmazingDataGateway(
+        settings_factory(endpoints="primary.invalid:8600,backup.invalid:8600"),
+        module_loader=lambda: FakeAmazingDataModule(login_failures=2),
+    )
+
+    with pytest.raises(SdkAuthenticationError) as error:
+        gateway.connect()
+
+    message = str(error.value)
+    assert "primary.invalid" not in message
+    assert "backup.invalid" not in message
+    assert "account-value" not in message
+    assert "password-value" not in message
+
+
+def test_gateway_maps_documented_sdk_methods_to_domain_values(settings_factory) -> None:
+    from amazingdata_service.sdk.real import RealAmazingDataGateway
+
+    module = FakeAmazingDataModule()
+    gateway = RealAmazingDataGateway(settings_factory(), module_loader=lambda: module)
+    gateway.connect()
+
+    securities = gateway.get_securities("stock")
+    calendar = gateway.get_calendar("SZ", "trade")
+    rows = gateway.query_klines(
+        KlineQuery(
+            codes=("000001.SZ",),
+            begin_date=date(2026, 9, 1),
+            end_date=date(2026, 9, 18),
+            period="day",
+        )
+    )
+
+    assert securities == [{"code": "000001.SZ", "security_type": "stock"}]
+    assert module.code_info_calls == ["stock"]
+    assert calendar == ["20260918"]
+    assert module.calendar_calls[0] == {"data_type": "trade", "market": "SZ", "date": ""}
+    assert module.kline_calls[0]["code_list"] == ["000001.SZ"]
+    assert module.kline_calls[0]["begin_date"] == "20260901"
+    assert module.kline_calls[0]["end_date"] == "20260918"
+    assert rows[0].code == "000001.SZ"
+
+
+def test_parse_endpoints_preserves_configured_order() -> None:
+    from amazingdata_service.sdk.real import parse_endpoints
+
+    endpoints = parse_endpoints(" first.invalid:1, second.invalid:2 ")
+
+    assert [(endpoint.host, endpoint.port) for endpoint in endpoints] == [
+        ("first.invalid", 1),
+        ("second.invalid", 2),
+    ]
