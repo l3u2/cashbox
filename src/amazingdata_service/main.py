@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import asyncio
 from contextlib import asynccontextmanager
+from pathlib import Path
 from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException, Request
@@ -10,8 +12,10 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from amazingdata_service.api.health import router as health_router
 from amazingdata_service.api.market import router as market_router
+from amazingdata_service.api.realtime import router as realtime_router
 from amazingdata_service.application.market import InvalidMarketRequest, MarketService
-from amazingdata_service.core.config import Settings
+from amazingdata_service.application.realtime import RealtimeHub, SubscriptionRunner
+from amazingdata_service.core.config import Settings, load_realtime_config
 from amazingdata_service.core.errors import (
     SdkAuthenticationError,
     SdkTimeoutError,
@@ -41,13 +45,28 @@ def create_app(
     configured_settings = settings or Settings()
     configured_gateway = gateway if gateway is not None else RealAmazingDataGateway(configured_settings)
     executor = SerializedSdkExecutor(configured_gateway, configured_settings.sdk_timeout_seconds)
+    realtime_config = load_realtime_config(Path(configured_settings.collection_config_path))
 
     @asynccontextmanager
-    async def lifespan(_: FastAPI):
+    async def lifespan(app: FastAPI):
         try:
             await executor.call("connect")
         except (SdkAuthenticationError, SdkUnavailableError, SdkUpstreamError, SdkTimeoutError):
             pass
+        hub = RealtimeHub(realtime_config.client_queue_size)
+        app.state.realtime_hub = hub
+        app.state.realtime_runner = None
+        run_subscription = getattr(configured_gateway, "run_subscription", None)
+        if realtime_config.enabled and callable(run_subscription):
+            runner = SubscriptionRunner(
+                configured_gateway,
+                realtime_config.codes,
+                realtime_config.periods,
+                hub,
+                asyncio.get_running_loop(),
+            )
+            runner.start()
+            app.state.realtime_runner = runner
         yield
         executor.shutdown(wait=not executor.degraded)
 
@@ -56,6 +75,7 @@ def create_app(
     app.state.gateway = configured_gateway
     app.state.sdk_executor = executor
     app.state.market_service = MarketService(executor, configured_settings)
+    app.state.realtime_config = realtime_config
 
     @app.middleware("http")
     async def add_request_id(request: Request, call_next):
@@ -108,4 +128,5 @@ def create_app(
 
     app.include_router(health_router)
     app.include_router(market_router)
+    app.include_router(realtime_router)
     return app

@@ -6,6 +6,9 @@ import importlib
 import inspect
 import logging
 from collections.abc import Callable, Mapping
+from dataclasses import fields, is_dataclass
+from datetime import UTC, date, datetime
+from enum import Enum
 from types import ModuleType
 from typing import Any
 
@@ -17,7 +20,30 @@ from amazingdata_service.core.errors import (
 )
 from amazingdata_service.core.logging import configured_logger
 from amazingdata_service.sdk.normalize import normalize_kline_frames
-from amazingdata_service.sdk.ports import Endpoint, GatewayStatus, KlineQuery, KlineRow
+from amazingdata_service.sdk.ports import (
+    Endpoint,
+    GatewayStatus,
+    KlineQuery,
+    KlineRow,
+    MarketEvent,
+)
+
+_SUBSCRIPTION_PERIOD_ATTRIBUTES = {
+    "snapshot": "snapshot",
+    "min1": "min1",
+    "min3": "min3",
+    "min5": "min5",
+    "min10": "min10",
+    "min15": "min15",
+    "min30": "min30",
+    "min60": "min60",
+    "min120": "min120",
+    "day": "day",
+    "week": "week",
+    "month": "month",
+    "season": "season",
+    "year": "year",
+}
 
 
 def parse_endpoints(value: str) -> tuple[Endpoint, ...]:
@@ -160,6 +186,27 @@ class RealAmazingDataGateway:
         except Exception:  # noqa: BLE001 - private SDK errors have no stable public hierarchy.
             raise SdkUpstreamError("AmazingData request failed") from None
 
+    def run_subscription(
+        self,
+        codes: tuple[str, ...],
+        periods: tuple[str, ...],
+        emit: Callable[[MarketEvent], None],
+    ) -> None:
+        """Register each configured callback and enter the SDK's one blocking run loop."""
+
+        try:
+            module = self._require_module()
+            sub_data = module.SubscribeData()
+            for period in periods:
+                sdk_period = _subscription_period(module, period)
+                decorator = sub_data.register(code_list=list(codes), period=sdk_period)
+                decorator(_subscription_callback(period, emit))
+            sub_data.run()
+        except (SdkUnavailableError, SdkUpstreamError):
+            raise
+        except Exception:  # noqa: BLE001 - private SDK errors have no stable public hierarchy.
+            raise SdkUpstreamError("AmazingData subscription failed") from None
+
     def _load_module(self) -> ModuleType:
         if self._module is not None:
             return self._module
@@ -232,3 +279,112 @@ def _as_records(value: Any) -> list[dict[str, Any]]:
     else:
         records = value
     return [dict(record) for record in records]
+
+
+def _subscription_period(module: ModuleType, period: str) -> Any:
+    attribute = _SUBSCRIPTION_PERIOD_ATTRIBUTES.get(period)
+    if attribute is None:
+        raise SdkUpstreamError("AmazingData subscription period is unsupported")
+    try:
+        return getattr(module.constant.Period, attribute).value
+    except AttributeError:
+        raise SdkUpstreamError("AmazingData SDK subscription period is unsupported") from None
+
+
+def _subscription_callback(
+    configured_period: str, emit: Callable[[MarketEvent], None]
+) -> Callable[[Any, Any], None]:
+    def callback(data: Any, _: Any) -> None:
+        emit(_market_event_from_sdk(data, configured_period))
+
+    return callback
+
+
+def _market_event_from_sdk(data: Any, period: str) -> MarketEvent:
+    payload = _json_safe_public_data(data)
+    code = _first_string(payload, ("code", "market_code", "MARKET_CODE", "symbol"))
+    timestamp = _first_timestamp(
+        payload,
+        ("timestamp", "datetime", "time", "data_time", "update_time", "TRADE_TIME"),
+    )
+    if code is None or timestamp is None:
+        raise SdkUpstreamError("AmazingData subscription event is invalid")
+    return MarketEvent(
+        type="snapshot" if period == "snapshot" else "kline",
+        code=code,
+        period=period,
+        timestamp=timestamp,
+        data=payload,
+    )
+
+
+def _json_safe_public_data(data: Any) -> dict[str, Any]:
+    values = _public_sdk_values(data)
+    return {name: _json_safe_value(value) for name, value in values.items()}
+
+
+def _public_sdk_values(data: Any) -> Mapping[str, Any]:
+    if isinstance(data, Mapping):
+        return {str(name): value for name, value in data.items() if not str(name).startswith("_")}
+    if is_dataclass(data):
+        return {
+            field.name: getattr(data, field.name)
+            for field in fields(data)
+            if not field.name.startswith("_")
+        }
+    try:
+        values = vars(data)
+    except TypeError:
+        slots = getattr(data, "__slots__", ())
+        if isinstance(slots, str):
+            slots = (slots,)
+        if not isinstance(slots, tuple):
+            raise SdkUpstreamError("AmazingData subscription event is invalid") from None
+        return {
+            name: getattr(data, name)
+            for name in slots
+            if isinstance(name, str) and not name.startswith("_") and hasattr(data, name)
+        }
+    return {name: value for name, value in values.items() if not name.startswith("_")}
+
+
+def _json_safe_value(value: Any) -> Any:
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, datetime):
+        return _timestamp_as_json(value)
+    if isinstance(value, date):
+        return value.isoformat()
+    if isinstance(value, Enum):
+        return _json_safe_value(value.value)
+    if isinstance(value, Mapping):
+        return {str(name): _json_safe_value(item) for name, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe_value(item) for item in value]
+    raise SdkUpstreamError("AmazingData subscription event contains unsupported data")
+
+
+def _first_string(values: Mapping[str, Any], names: tuple[str, ...]) -> str | None:
+    for name in names:
+        value = values.get(name)
+        if isinstance(value, str) and value:
+            return value
+    return None
+
+
+def _first_timestamp(values: Mapping[str, Any], names: tuple[str, ...]) -> datetime | None:
+    for name in names:
+        value = values.get(name)
+        if isinstance(value, datetime):
+            return value
+        if isinstance(value, str):
+            try:
+                return datetime.fromisoformat(value)
+            except ValueError:
+                continue
+    return None
+
+
+def _timestamp_as_json(value: datetime) -> str:
+    timestamp = value if value.tzinfo is not None else value.replace(tzinfo=UTC)
+    return timestamp.astimezone(UTC).isoformat().replace("+00:00", "Z")

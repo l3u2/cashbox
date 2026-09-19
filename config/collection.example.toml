@@ -7,5 +7,7 @@ periods = []
 batch_size = 100
 
 [realtime]
+enabled = false
 codes = []
 periods = []
+client_queue_size = 100

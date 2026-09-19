@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from datetime import date
+from dataclasses import dataclass
+from datetime import UTC, date, datetime
+from types import SimpleNamespace
 
 import pytest
 
@@ -180,4 +182,83 @@ def test_parse_endpoints_preserves_configured_order() -> None:
     assert [(endpoint.host, endpoint.port) for endpoint in endpoints] == [
         ("first.invalid", 1),
         ("second.invalid", 2),
+    ]
+
+
+@dataclass
+class PublicSubscriptionTick:
+    """Mirror public SDK event fields while proving private data is never exposed."""
+
+    code: str
+    timestamp: datetime
+    last: int
+    _private_value: str = "must not be exposed"
+
+
+class FakeSubscribeData:
+    """Capture decorator registrations and synchronously invoke their callbacks."""
+
+    def __init__(self) -> None:
+        self.registrations: list[tuple[list[str], str, object]] = []
+        self.run_calls = 0
+
+    def register(self, *, code_list: list[str], period: str):
+        def decorate(callback):
+            self.registrations.append((code_list, period, callback))
+            return callback
+
+        return decorate
+
+    def run(self) -> None:
+        self.run_calls += 1
+        for _, period, callback in self.registrations:
+            callback(
+                PublicSubscriptionTick(
+                    code="600000.SH",
+                    timestamp=datetime(2026, 9, 19, 9, 30, tzinfo=UTC),
+                    last=7,
+                ),
+                period,
+            )
+
+
+def test_run_subscription_registers_each_period_once_and_maps_public_sdk_data(settings_factory) -> None:
+    """The real adapter must translate periods, invoke one run loop, and emit safe events."""
+
+    from amazingdata_service.sdk.real import RealAmazingDataGateway
+
+    class ModuleWithSubscriptions(FakeAmazingDataModule):
+        constant = SimpleNamespace(
+            Period=SimpleNamespace(
+                snapshot=SimpleNamespace(value="sdk-snapshot"),
+                min1=SimpleNamespace(value="sdk-min1"),
+            )
+        )
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.subscription = FakeSubscribeData()
+
+        def SubscribeData(self) -> FakeSubscribeData:
+            return self.subscription
+
+    module = ModuleWithSubscriptions()
+    gateway = RealAmazingDataGateway(settings_factory(), module_loader=lambda: module)
+    gateway.connect()
+    events = []
+
+    gateway.run_subscription(
+        codes=("600000.SH",),
+        periods=("snapshot", "min1"),
+        emit=events.append,
+    )
+
+    assert [(codes, period) for codes, period, _ in module.subscription.registrations] == [
+        (["600000.SH"], "sdk-snapshot"),
+        (["600000.SH"], "sdk-min1"),
+    ]
+    assert module.subscription.run_calls == 1
+    assert [(event.type, event.code, event.period, event.data) for event in events] == [
+        ("snapshot", "600000.SH", "snapshot", {"code": "600000.SH", "timestamp": "2026-09-19T09:30:00Z", "last": 7}),
+        ("kline", "600000.SH", "min1", {"code": "600000.SH", "timestamp": "2026-09-19T09:30:00Z", "last": 7}),
     ]

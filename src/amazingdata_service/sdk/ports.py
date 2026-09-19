@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Any, Protocol
@@ -43,6 +44,17 @@ class KlineRow:
     period: str
 
 
+@dataclass(frozen=True, slots=True)
+class MarketEvent:
+    """A JSON-safe market update emitted by a configured SDK subscription."""
+
+    type: str
+    code: str
+    period: str
+    timestamp: datetime
+    data: Mapping[str, Any]
+
+
 class AmazingDataGateway(Protocol):
     def connect(self) -> GatewayStatus: ...
 
@@ -53,3 +65,10 @@ class AmazingDataGateway(Protocol):
     def get_calendar(self, market: str, data_type: str) -> list[str]: ...
 
     def query_klines(self, query: KlineQuery) -> list[KlineRow]: ...
+
+    def run_subscription(
+        self,
+        codes: tuple[str, ...],
+        periods: tuple[str, ...],
+        emit: Callable[[MarketEvent], None],
+    ) -> None: ...

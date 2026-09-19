@@ -7,6 +7,7 @@ from amazingdata_service.sdk.ports import (
     GatewayStatus,
     KlineQuery,
     KlineRow,
+    MarketEvent,
 )
 
 __all__ = [
@@ -16,5 +17,6 @@ __all__ = [
     "GatewayStatus",
     "KlineQuery",
     "KlineRow",
+    "MarketEvent",
     "normalize_kline_frames",
 ]
