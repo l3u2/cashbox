@@ -48,6 +48,20 @@ Copy-Item config\collection.example.toml config\collection.toml
 `http://127.0.0.1:8000/health/live` 检查进程存活，通过
 `http://127.0.0.1:8000/health/ready` 检查 SDK 登录状态。
 
+```powershell
+Invoke-RestMethod "http://127.0.0.1:8000/health/live"
+$docs = Invoke-WebRequest "http://127.0.0.1:8000/docs" -UseBasicParsing
+$docs.StatusCode
+# PowerShell 7+ supports -SkipHttpErrorCheck, so credential-free 503 remains inspectable.
+$ready = Invoke-WebRequest "http://127.0.0.1:8000/health/ready" -UseBasicParsing -SkipHttpErrorCheck
+$ready.StatusCode
+$ready.Content
+```
+
+预期 liveness 返回 `200` 和 `status=ok`，Swagger 返回 `200`。未配置凭据时 readiness
+正常返回可检查的 `503`，其安全 JSON 仅包含 SDK、degraded、DuckDB 和 Parquet 就绪字段，
+不包含凭据或端点。
+
 服务只绑定回环地址 `127.0.0.1`，仅供本机进程使用。不要将其部署到公网或局域网，
 不要使用反向代理、端口转发或防火墙规则将其暴露给其他主机。
 
@@ -72,11 +86,13 @@ Copy-Item config\collection.example.toml config\collection.toml
 
 ## 本地持久化采集
 
-`AMAZINGDATA_DATA_ROOT` 默认为 `data`。在这个根目录内，SDK 自己的可恢复缓存使用
-`data/sdk_cache`；历史 K 线按周期和交易日写入
-`data/parquet/klines`；作业、作业状态和本地目录使用 `data/catalog.duckdb`。请为整个
-数据根预留空间。手册中约 500 GB 的 SDK 缓存容量是容量规划建议，不是服务运行时会
-自动保留或保证的额度；应根据授权数据范围、保留期和可用磁盘制定更高或更低的计划。
+`AMAZINGDATA_DATA_ROOT` 默认为 `data`。`data/sdk_cache` 是为显式传入绝对
+`local_path` 的厂商本地缓存 API 预留、由操作者指定的路径；该类 API 使用 HDF5。当前
+FastAPI K 线采集调用的 `MarketData.query_kline(code_list, begin_date, end_date, period)`
+不配置 `local_path`，因此不会自动创建或填充 `data/sdk_cache`。历史 K 线按周期和交易日
+写入 `data/parquet/klines`；作业、作业状态和本地目录使用 `data/catalog.duckdb`。
+手册中建议的 500 GB 以上本地容量仅适用于启用了这些厂商本地缓存 API 的场景；应按授权
+数据范围、保留期和可用磁盘进行容量规划，服务不会自动保留或保证该额度。
 
 手工采集会先持久化一个作业，再由单个后台 worker 串行经 SDK 执行器拉取并原子 upsert
 Parquet，随后从 DuckDB 查询本地 Parquet 返回结果。作业状态如下：
@@ -113,8 +129,8 @@ curl.exe -sS "http://127.0.0.1:8000/api/v1/klines?codes=600000.SH&begin_date=202
 
 备份或恢复必须保持 DuckDB 作业目录和 Parquet 分区一致：先停止服务，再一起复制或恢复
 `data/catalog.duckdb` 与 `data/parquet/klines`；也可使用能保证两者同一时点的一致性快照。
-不要在服务写入期间分别复制这两个位置。SDK 缓存按厂商规则可重建，但不应用它替代本地
-K 线和作业目录的备份。
+不要在服务写入期间分别复制这两个位置。当前平台的备份和恢复源数据仅为这组 DuckDB 与
+Parquet；`data/sdk_cache` 不参与当前采集路径，也不是平台备份的一部分。
 
 `/health/live` 只表示进程存活；`/health/ready` 还要求 SDK 登录、DuckDB 和 Parquet
 可用，并且 SDK 执行器未降级。存储初始化、读写失败会令就绪检查返回 `503`，采集和

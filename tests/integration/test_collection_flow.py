@@ -1,4 +1,8 @@
-"""End-to-end collection through the production FastAPI lifespan."""
+r"""End-to-end collection through the production FastAPI lifespan.
+
+Command:
+    .\.venv\Scripts\python.exe -m pytest tests\integration\test_collection_flow.py -q
+"""
 
 from __future__ import annotations
 
