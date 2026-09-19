@@ -14,7 +14,9 @@ from amazingdata_service.main import create_app
 
 
 def test_inherited_child_environment_is_safe() -> None:
-    assert not any(name.startswith("AMAZINGDATA_") for name in os.environ)
+    assert {
+        name for name in os.environ if name.startswith("AMAZINGDATA_")
+    } <= {"AMAZINGDATA_DATA_ROOT"}
     with TestClient(create_app(Settings(_env_file=None))) as client:
         assert client.get("/health/ready").status_code == 503
     assert "AmazingData" not in sys.modules

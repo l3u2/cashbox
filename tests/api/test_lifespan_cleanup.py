@@ -143,3 +143,43 @@ async def test_shutdown_stops_realtime_delivery_before_logout_without_joining_sd
         app.state.realtime_runner._thread.join(timeout=1)
         assert not app.state.realtime_runner._thread.is_alive()
         await lifecycle.__aexit__(None, None, None)
+
+
+@pytest.mark.asyncio
+async def test_shutdown_stops_collection_before_sdk_and_closes_storage(tmp_path, monkeypatch) -> None:
+    from amazingdata_service.jobs.worker import CollectionWorker
+    from amazingdata_service.sdk.executor import SerializedSdkExecutor
+    from amazingdata_service.storage.duckdb import DuckDbRepository
+
+    events: list[str] = []
+    original_stop = CollectionWorker.stop
+    original_shutdown = SerializedSdkExecutor.shutdown
+    original_close = DuckDbRepository.close
+
+    async def stop(self, timeout_seconds: float) -> None:
+        events.append("worker")
+        await original_stop(self, timeout_seconds)
+
+    def shutdown(self, wait: bool = False) -> None:
+        events.append("executor")
+        original_shutdown(self, wait)
+
+    def close(self) -> None:
+        events.append("repository")
+        original_close(self)
+
+    class OrderedGateway(CleanupGateway):
+        def disconnect(self):
+            events.append("disconnect")
+            super().disconnect()
+
+    monkeypatch.setattr(CollectionWorker, "stop", stop)
+    monkeypatch.setattr(SerializedSdkExecutor, "shutdown", shutdown)
+    monkeypatch.setattr(DuckDbRepository, "close", close)
+    settings = Settings(_env_file=None, data_root=str(tmp_path / "data"))
+    app = create_app(settings, OrderedGateway())
+    async with app.router.lifespan_context(app):
+        pass
+
+    assert events.index("worker") < events.index("disconnect")
+    assert events.index("disconnect") < events.index("executor") < events.index("repository")

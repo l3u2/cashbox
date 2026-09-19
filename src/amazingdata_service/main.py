@@ -10,9 +10,12 @@ from fastapi.exceptions import RequestValidationError, ResponseValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from amazingdata_service.api.collection import router as collection_router
+from amazingdata_service.api.dependencies import StorageUnavailableError
 from amazingdata_service.api.health import router as health_router
 from amazingdata_service.api.market import router as market_router
 from amazingdata_service.api.realtime import router as realtime_router
+from amazingdata_service.application.collection import CollectionService, InvalidCollectionRequest
 from amazingdata_service.application.market import InvalidMarketRequest, MarketService
 from amazingdata_service.application.realtime import RealtimeHub, SubscriptionRunner
 from amazingdata_service.core.config import Settings, load_realtime_config
@@ -23,9 +26,12 @@ from amazingdata_service.core.errors import (
     SdkUnavailableError,
     SdkUpstreamError,
 )
+from amazingdata_service.jobs.worker import CollectionWorker
 from amazingdata_service.sdk.executor import SerializedSdkExecutor
 from amazingdata_service.sdk.ports import AmazingDataGateway
 from amazingdata_service.sdk.real import RealAmazingDataGateway
+from amazingdata_service.storage.duckdb import DuckDbRepository
+from amazingdata_service.storage.parquet import ParquetKlineStore
 
 
 def _error_response(request: Request, status_code: int, code: str, message: str) -> JSONResponse:
@@ -50,6 +56,48 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        repository: DuckDbRepository | None = None
+        try:
+            data_root = Path(configured_settings.data_root)
+            parquet_root = data_root / "parquet" / "klines"
+            data_root.mkdir(parents=True, exist_ok=True)
+            parquet_root.mkdir(parents=True, exist_ok=True)
+            store = ParquetKlineStore(parquet_root)
+            app.state.parquet_ready = True
+            repository = DuckDbRepository(data_root / "catalog.duckdb", parquet_root)
+            repository.initialize()
+            repository.interrupt_running_jobs()
+            worker = CollectionWorker(
+                repository=repository,
+                store=store,
+                executor=executor,
+            )
+            service = CollectionService(repository, on_job_created=worker.notify)
+            worker.start()
+            app.state.repository = repository
+            app.state.store = store
+            app.state.parquet_store = store
+            app.state.service = service
+            app.state.collection_service = service
+            app.state.worker = worker
+            app.state.collection_worker = worker
+            app.state.duckdb_ready = True
+            app.state.storage_ready = True
+        except Exception:  # noqa: BLE001 - storage failure must not prevent liveness.
+            app.state.storage_ready = False
+            app.state.duckdb_ready = False
+            app.state.repository = None
+            app.state.store = None
+            app.state.parquet_store = None
+            app.state.service = None
+            app.state.collection_service = None
+            app.state.worker = None
+            app.state.collection_worker = None
+            if repository is not None:
+                try:
+                    repository.close()
+                except Exception:  # noqa: BLE001,S110 - storage failure must not block liveness.
+                    pass
         try:
             await executor.call("connect")
         except (SdkAuthenticationError, SdkUnavailableError, SdkUpstreamError, SdkTimeoutError):
@@ -77,6 +125,12 @@ def create_app(
                 runner.stop()
             hub.fail("The market data subscription is unavailable.")
             try:
+                worker = app.state.collection_worker
+                if worker is not None:
+                    try:
+                        await worker.stop(configured_settings.collection_worker_stop_timeout_seconds)
+                    except Exception:  # noqa: BLE001,S110 - SDK cleanup must still proceed.
+                        pass
                 if not executor.degraded:
                     try:
                         await asyncio.wait_for(
@@ -87,6 +141,12 @@ def create_app(
                         pass
             finally:
                 executor.shutdown()
+                repository = app.state.repository
+                if repository is not None:
+                    try:
+                        repository.close()
+                    except Exception:  # noqa: BLE001,S110 - cleanup is best effort.
+                        pass
 
     app = FastAPI(lifespan=lifespan)
     app.state.settings = configured_settings
@@ -94,6 +154,16 @@ def create_app(
     app.state.sdk_executor = executor
     app.state.market_service = MarketService(executor, configured_settings)
     app.state.realtime_config = realtime_config
+    app.state.storage_ready = False
+    app.state.duckdb_ready = False
+    app.state.parquet_ready = False
+    app.state.repository = None
+    app.state.store = None
+    app.state.parquet_store = None
+    app.state.service = None
+    app.state.collection_service = None
+    app.state.worker = None
+    app.state.collection_worker = None
 
     @app.middleware("http")
     async def add_request_id(request: Request, call_next):
@@ -108,8 +178,15 @@ def create_app(
         return _error_response(request, 422, "validation_error", "Request validation failed.")
 
     @app.exception_handler(InvalidMarketRequest)
+    @app.exception_handler(InvalidCollectionRequest)
     async def invalid_market_request(request: Request, _: InvalidMarketRequest) -> JSONResponse:
         return _error_response(request, 422, "validation_error", "Request validation failed.")
+
+    @app.exception_handler(StorageUnavailableError)
+    async def storage_unavailable(request: Request, _: StorageUnavailableError) -> JSONResponse:
+        return _error_response(
+            request, 503, "storage_unavailable", "Persistent K-line storage is unavailable."
+        )
 
     @app.exception_handler(SdkTimeoutError)
     async def sdk_timeout(request: Request, _: SdkTimeoutError) -> JSONResponse:
@@ -145,6 +222,7 @@ def create_app(
         return _error_response(request, 500, "internal_error", "An internal server error occurred.")
 
     app.include_router(health_router)
+    app.include_router(collection_router)
     app.include_router(market_router)
     app.include_router(realtime_router)
     return app

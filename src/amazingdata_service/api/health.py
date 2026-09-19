@@ -32,5 +32,11 @@ def ready(request: Request) -> JSONResponse:
         "sdk_version": status.version,
         "endpoint_index": status.endpoint_index,
         "degraded": degraded,
+        "duckdb": getattr(request.app.state, "duckdb_ready", False),
+        "parquet": getattr(request.app.state, "parquet_ready", False),
     }
-    return JSONResponse(status_code=200 if status.logged_in and not degraded else 503, content=body)
+    storage_ready = getattr(request.app.state, "storage_ready", False)
+    return JSONResponse(
+        status_code=200 if status.logged_in and not degraded and storage_ready else 503,
+        content=body,
+    )

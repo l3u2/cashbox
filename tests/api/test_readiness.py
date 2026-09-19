@@ -26,6 +26,8 @@ def test_readiness_reports_connected_gateway_without_endpoint_values() -> None:
         "sdk_version": "fake-1.1.9",
         "endpoint_index": 0,
         "degraded": False,
+        "duckdb": True,
+        "parquet": True,
     }
 
 
@@ -49,6 +51,8 @@ def test_readiness_returns_503_when_gateway_is_not_logged_in() -> None:
         "sdk_version",
         "endpoint_index",
         "degraded",
+        "duckdb",
+        "parquet",
     }
 
 
@@ -72,3 +76,36 @@ def test_liveness_starts_without_credentials_while_readiness_is_not_ready() -> N
     assert liveness.status_code == 200
     assert liveness.json() == {"status": "ok"}
     assert readiness.status_code == 503
+
+
+def test_storage_initialization_failure_keeps_liveness_available(
+    monkeypatch, tmp_path
+) -> None:
+    from amazingdata_service.storage.duckdb import DuckDbRepository
+
+    def fail_initialize(self) -> None:
+        raise OSError(f"private path: {tmp_path}")
+
+    monkeypatch.setattr(DuckDbRepository, "initialize", fail_initialize)
+    settings = Settings(_env_file=None, data_root=str(tmp_path / "unavailable"))
+    with TestClient(create_app(settings, FakeGateway())) as client:
+        liveness = client.get("/health/live")
+        readiness = client.get("/health/ready")
+        collection = client.post(
+            "/api/v1/collections/klines",
+            json={
+                "codes": ["600000.SH"],
+                "begin_date": "2026-09-18",
+                "end_date": "2026-09-18",
+                "period": "day",
+                "batch_size": 50,
+            },
+        )
+
+    assert liveness.status_code == 200
+    assert readiness.status_code == 503
+    assert readiness.json()["duckdb"] is False
+    assert readiness.json()["parquet"] is True
+    assert collection.status_code == 503
+    assert str(tmp_path) not in readiness.text
+    assert str(tmp_path) not in collection.text

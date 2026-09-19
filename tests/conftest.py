@@ -16,7 +16,7 @@ class _BlockPrivateSdk(importlib.abc.MetaPathFinder):
 
 
 @pytest.fixture(autouse=True)
-def isolate_non_live_tests(request, monkeypatch):
+def isolate_non_live_tests(request, monkeypatch, tmp_path):
     """Erase inherited SDK configuration and fail before private imports or transport."""
 
     if request.node.get_closest_marker("live") and os.getenv("AMAZINGDATA_RUN_LIVE") == "1":
@@ -25,6 +25,7 @@ def isolate_non_live_tests(request, monkeypatch):
     for name in tuple(os.environ):
         if name.upper().startswith("AMAZINGDATA_"):
             monkeypatch.delenv(name)
+    monkeypatch.setenv("AMAZINGDATA_DATA_ROOT", str(tmp_path / "data"))
     assert not any(name.split(".")[0].lower() in {"amazingdata", "tgw"} for name in sys.modules)
     blocker = _BlockPrivateSdk()
     sys.meta_path.insert(0, blocker)

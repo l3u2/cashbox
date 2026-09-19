@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 DEFAULT_REALTIME_CLIENT_QUEUE_SIZE = 100
@@ -116,3 +117,6 @@ class Settings(BaseSettings):
     max_query_codes: int = 100
     max_query_days: int = 366
     collection_config_path: str = "config/collection.toml"
+    data_root: str = "data"
+    max_stored_query_rows: int = Field(default=10_000, gt=0)
+    collection_worker_stop_timeout_seconds: float = Field(default=1.0, gt=0)
