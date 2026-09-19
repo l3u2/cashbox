@@ -6,6 +6,6 @@ runtime/
 __pycache__/
 .pytest_cache/
 .ruff_cache/
+.superpowers/
 *.py[cod]
 AmazingData开发手册.pdf
-
