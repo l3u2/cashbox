@@ -126,6 +126,52 @@ def test_gateway_maps_documented_sdk_methods_to_domain_values(settings_factory) 
     assert rows[0].code == "000001.SZ"
 
 
+def test_query_klines_does_not_pass_speculative_code_aliases(settings_factory) -> None:
+    from amazingdata_service.sdk.real import RealAmazingDataGateway
+
+    class MarketDataWithKwargs:
+        def __init__(self) -> None:
+            self.code_list: list[str] | None = None
+            self.extra_keywords: dict[str, object] | None = None
+
+        def query_kline(
+            self,
+            code_list: list[str],
+            begin_date: str,
+            end_date: str,
+            period: str,
+            **kwargs: object,
+        ) -> object:
+            self.code_list = code_list
+            self.extra_keywords = kwargs
+            return FakeAmazingDataModule().MarketData(None).query_kline(
+                code_list, begin_date, end_date, period
+            )
+
+    class ModuleWithKwargs(FakeAmazingDataModule):
+        def __init__(self) -> None:
+            super().__init__()
+            self.market_data = MarketDataWithKwargs()
+
+        def MarketData(self, calendar: object) -> MarketDataWithKwargs:
+            return self.market_data
+
+    module = ModuleWithKwargs()
+    gateway = RealAmazingDataGateway(settings_factory(), module_loader=lambda: module)
+    gateway.connect()
+    gateway.query_klines(
+        KlineQuery(
+            codes=("000001.SZ",),
+            begin_date=date(2026, 9, 1),
+            end_date=date(2026, 9, 18),
+            period="day",
+        )
+    )
+
+    assert module.market_data.code_list == ["000001.SZ"]
+    assert module.market_data.extra_keywords == {}
+
+
 def test_parse_endpoints_preserves_configured_order() -> None:
     from amazingdata_service.sdk.real import parse_endpoints
 

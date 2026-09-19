@@ -147,7 +147,6 @@ class RealAmazingDataGateway:
                 market_data.query_kline,
                 {
                     "code_list": list(query.codes),
-                    "codes": list(query.codes),
                     "begin_date": query.begin_date.strftime("%Y%m%d"),
                     "end_date": query.end_date.strftime("%Y%m%d"),
                     "period": query.period,
