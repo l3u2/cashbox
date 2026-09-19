@@ -1,0 +1,55 @@
+"""Pure domain contracts used by the AmazingData gateway."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import date, datetime
+from typing import Any, Protocol
+
+
+@dataclass(frozen=True, slots=True)
+class Endpoint:
+    host: str
+    port: int
+
+
+@dataclass(frozen=True, slots=True)
+class GatewayStatus:
+    available: bool
+    logged_in: bool
+    endpoint_index: int | None
+    version: str | None
+    detail: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class KlineQuery:
+    codes: tuple[str, ...]
+    begin_date: date
+    end_date: date
+    period: str
+
+
+@dataclass(frozen=True, slots=True)
+class KlineRow:
+    code: str
+    kline_time: datetime
+    open: float
+    high: float
+    low: float
+    close: float
+    volume: int
+    amount: float
+    period: str
+
+
+class AmazingDataGateway(Protocol):
+    def connect(self) -> GatewayStatus: ...
+
+    def status(self) -> GatewayStatus: ...
+
+    def get_securities(self, security_type: str) -> list[dict[str, Any]]: ...
+
+    def get_calendar(self, market: str, data_type: str) -> list[str]: ...
+
+    def query_klines(self, query: KlineQuery) -> list[KlineRow]: ...
