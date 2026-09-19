@@ -1,12 +1,12 @@
 [schedule]
-# Collection scheduling is not enabled by this gateway.
 enabled = false
-
-[collection]
-# Keep empty until a separate collection process owns explicit subscriptions.
+hour = 18
+minute = 0
+timezone = "Asia/Shanghai"
 codes = []
-periods = []
-batch_size = 100
+period = "day"
+lookback_days = 1
+batch_size = 50
 
 [realtime]
 # Set enabled to true only with explicit codes and supported periods.

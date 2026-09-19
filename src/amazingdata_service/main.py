@@ -18,7 +18,7 @@ from amazingdata_service.api.realtime import router as realtime_router
 from amazingdata_service.application.collection import CollectionService, InvalidCollectionRequest
 from amazingdata_service.application.market import InvalidMarketRequest, MarketService
 from amazingdata_service.application.realtime import RealtimeHub, SubscriptionRunner
-from amazingdata_service.core.config import Settings, load_realtime_config
+from amazingdata_service.core.config import CollectionConfig, Settings
 from amazingdata_service.core.errors import (
     SdkAuthenticationError,
     SdkError,
@@ -27,6 +27,7 @@ from amazingdata_service.core.errors import (
     SdkUpstreamError,
 )
 from amazingdata_service.core.storage_health import StorageComponent, StorageHealth
+from amazingdata_service.jobs.scheduler import CollectionScheduler
 from amazingdata_service.jobs.worker import CollectionWorker
 from amazingdata_service.sdk.executor import SerializedSdkExecutor
 from amazingdata_service.sdk.ports import AmazingDataGateway
@@ -70,7 +71,8 @@ def create_app(
     configured_settings = settings or Settings()
     configured_gateway = gateway if gateway is not None else RealAmazingDataGateway(configured_settings)
     executor = SerializedSdkExecutor(configured_gateway, configured_settings.sdk_timeout_seconds)
-    realtime_config = load_realtime_config(Path(configured_settings.collection_config_path))
+    collection_config = CollectionConfig.from_toml(Path(configured_settings.collection_config_path))
+    realtime_config = collection_config.realtime
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -121,6 +123,14 @@ def create_app(
                     repository.close()
                 except Exception:  # noqa: BLE001,S110 - storage failure must not block liveness.
                     pass
+        if collection_config.schedule.enabled and app.state.collection_service is not None:
+            scheduler = CollectionScheduler(
+                collection_config.schedule,
+                app.state.collection_service,
+                market_service=app.state.market_service,
+            )
+            scheduler.start()
+            app.state.collection_scheduler = scheduler
         try:
             await executor.call("connect")
         except (SdkAuthenticationError, SdkUnavailableError, SdkUpstreamError, SdkTimeoutError):
@@ -148,6 +158,9 @@ def create_app(
                 runner.stop()
             hub.fail("The market data subscription is unavailable.")
             try:
+                scheduler = app.state.collection_scheduler
+                if scheduler is not None:
+                    scheduler.shutdown()
                 worker = app.state.collection_worker
                 if worker is not None:
                     try:
@@ -174,6 +187,7 @@ def create_app(
                 app.state.collection_service = None
                 app.state.worker = None
                 app.state.collection_worker = None
+                app.state.collection_scheduler = None
                 if repository is not None:
                     try:
                         repository.close()
@@ -186,6 +200,7 @@ def create_app(
     app.state.sdk_executor = executor
     app.state.market_service = MarketService(executor, configured_settings)
     app.state.realtime_config = realtime_config
+    app.state.collection_config = collection_config
     app.state.storage_health = StorageHealth()
     _sync_storage_state(app)
     app.state.repository = None
@@ -195,6 +210,7 @@ def create_app(
     app.state.collection_service = None
     app.state.worker = None
     app.state.collection_worker = None
+    app.state.collection_scheduler = None
 
     @app.middleware("http")
     async def add_request_id(request: Request, call_next):
