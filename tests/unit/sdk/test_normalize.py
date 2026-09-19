@@ -105,6 +105,25 @@ def test_normalize_kline_frames_sorts_same_timestamp_by_code() -> None:
     assert [row.code for row in rows] == ["000001.SZ", "600000.SH"]
 
 
+def test_normalize_kline_frames_normalizes_mixed_timestamp_awareness_to_naive_utc() -> None:
+    naive_frame = pd.DataFrame(
+        [{"open": 1, "high": 2, "low": 1, "close": 2, "volume": 3, "amount": 4}],
+        index=pd.to_datetime(["2026-09-18 09:30:00"]),
+    )
+    utc_frame = pd.DataFrame(
+        [{"open": 1, "high": 2, "low": 1, "close": 2, "volume": 3, "amount": 4}],
+        index=pd.to_datetime(["2026-09-18 11:31:00+02:00"], utc=True),
+    )
+
+    rows = normalize_kline_frames({"NAIVE": naive_frame, "UTC": utc_frame}, period="day")
+
+    assert [(row.code, row.kline_time) for row in rows] == [
+        ("NAIVE", datetime(2026, 9, 18, 9, 30)),  # noqa: DTZ001
+        ("UTC", datetime(2026, 9, 18, 9, 31)),  # noqa: DTZ001
+    ]
+    assert all(row.kline_time.tzinfo is None for row in rows)
+
+
 def test_normalize_kline_frames_rejects_missing_ohlcva_columns() -> None:
     frame = pd.DataFrame(
         [{"open": 10, "high": 12, "low": 9, "close": 11, "volume": 123}],

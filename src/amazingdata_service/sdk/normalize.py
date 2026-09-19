@@ -79,6 +79,7 @@ def _is_finite(value: object) -> bool:
 
 
 def _to_datetime(value: object) -> datetime:
-    if not isinstance(value, pd.Timestamp):
-        value = pd.Timestamp(value)
-    return value.to_pydatetime()
+    timestamp = value if isinstance(value, pd.Timestamp) else pd.Timestamp(value)
+    if timestamp.tzinfo is not None:
+        timestamp = timestamp.tz_convert("UTC")
+    return timestamp.tz_localize(None).to_pydatetime()
