@@ -127,22 +127,27 @@ def _validate_stored_query(
     status_code=status.HTTP_202_ACCEPTED,
 )
 async def create_collection(
+    http_request: Request,
     request: CollectionCreateRequest,
     service: Annotated[CollectionService, Depends(get_collection_service)],
 ) -> CollectionJobResponse:
     """Persist one K-line collection job and notify the started worker."""
 
-    return CollectionJobResponse.from_job(service.create_kline_job(request.to_request()))
+    job = await http_request.app.state.storage_executor.call(
+        "duckdb", service.create_kline_job, request.to_request()
+    )
+    return CollectionJobResponse.from_job(job)
 
 
 @router.get("/collections/{job_id}", response_model=CollectionJobResponse)
 async def get_collection(
+    request: Request,
     job_id: UUID,
     service: Annotated[CollectionService, Depends(get_collection_service)],
 ) -> CollectionJobResponse:
     """Return durable status and progress for a collection job."""
 
-    job = service.get_job(str(job_id))
+    job = await request.app.state.storage_executor.call("duckdb", service.get_job, str(job_id))
     if job is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
     return CollectionJobResponse.from_job(job)
@@ -162,13 +167,19 @@ async def get_stored_klines(
 
     validated_codes = _validate_stored_query(codes, begin_date, end_date, period)
     try:
-        rows = repository.query_klines(
+        rows = await request.app.state.storage_executor.call(
+            "duckdb",
+            repository.query_klines,
             codes=validated_codes,
             begin_date=begin_date,
             end_date=end_date,
             period=period,
             limit=max_rows,
         )
+    except (ValueError, TypeError, ArithmeticError) as error:
+        raise InvalidCollectionRequest("Stored K-line query is invalid") from error
+    except StorageUnavailableError:
+        raise
     except Exception as error:
         report_storage_failure(request, "duckdb")
         raise StorageUnavailableError("Persistent K-line storage is unavailable") from error

@@ -76,23 +76,27 @@ class ParquetKlineStore:
         inserted_rows = 0
         total_rows = 0
         for (period, trade_date), incoming_rows in partitions.items():
-            partition_path = self._root / f"period={period.value}" / f"trade_date={trade_date.isoformat()}"
-            final_path = partition_path / "data.parquet"
-            partition_path.mkdir(parents=True, exist_ok=True)
-
-            existing_records = _read_records(final_path, period) if final_path.exists() else []
-            incoming_records = [_record_from_row(row) for row in incoming_rows]
-            existing_keys = {_record_key(record) for record in existing_records}
-            incoming_keys = {_record_key(record) for record in incoming_records}
-            inserted_rows += len(incoming_keys - existing_keys)
-
-            merged_records = _merge_records(existing_records, incoming_records)
-            table = pa.Table.from_pylist(
-                [{name: record[name] for name in _COLUMN_NAMES} for record in merged_records],
-                schema=_SCHEMA,
+            partition_path = (
+                self._root / f"period={period.value}" / f"trade_date={trade_date.isoformat()}"
             )
-            _replace_partition(table, partition_path, final_path)
-            total_rows += len(merged_records)
+            final_path = partition_path / "data.parquet"
+            try:
+                partition_path.mkdir(parents=True, exist_ok=True)
+                existing_records = _read_records(final_path, period) if final_path.exists() else []
+                incoming_records = [_record_from_row(row) for row in incoming_rows]
+                existing_keys = {_record_key(record) for record in existing_records}
+                incoming_keys = {_record_key(record) for record in incoming_records}
+                inserted_rows += len(incoming_keys - existing_keys)
+
+                merged_records = _merge_records(existing_records, incoming_records)
+                table = pa.Table.from_pylist(
+                    [{name: record[name] for name in _COLUMN_NAMES} for record in merged_records],
+                    schema=_SCHEMA,
+                )
+                _replace_partition(table, partition_path, final_path)
+                total_rows += len(merged_records)
+            except OSError as error:
+                raise StorageWriteError("Unable to write Parquet partition") from error
 
         return WriteResult(
             partitions=len(partitions), inserted_rows=inserted_rows, total_rows=total_rows

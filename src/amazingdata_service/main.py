@@ -33,6 +33,7 @@ from amazingdata_service.sdk.executor import SerializedSdkExecutor
 from amazingdata_service.sdk.ports import AmazingDataGateway
 from amazingdata_service.sdk.real import RealAmazingDataGateway
 from amazingdata_service.storage.duckdb import DuckDbRepository
+from amazingdata_service.storage.executor import SerializedStorageExecutor
 from amazingdata_service.storage.parquet import ParquetKlineStore
 
 
@@ -69,105 +70,114 @@ def create_app(
     """Create an app with a lazily constructed SDK adapter or injectable fake gateway."""
 
     configured_settings = settings or Settings()
-    configured_gateway = gateway if gateway is not None else RealAmazingDataGateway(configured_settings)
-    executor = SerializedSdkExecutor(configured_gateway, configured_settings.sdk_timeout_seconds)
+    configured_gateway = (
+        gateway if gateway is not None else RealAmazingDataGateway(configured_settings)
+    )
     collection_config = CollectionConfig.from_toml(Path(configured_settings.collection_config_path))
     realtime_config = collection_config.realtime
+    executor = SerializedSdkExecutor(configured_gateway, configured_settings.sdk_timeout_seconds)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         app.state.storage_health.reset()
         _sync_storage_state(app)
         repository: DuckDbRepository | None = None
+        worker: CollectionWorker | None = None
+        scheduler: CollectionScheduler | None = None
+        hub: RealtimeHub | None = None
+        runner: SubscriptionRunner | None = None
+        storage_executor: SerializedStorageExecutor | None = None
+        connected = False
         try:
-            data_root = Path(configured_settings.data_root)
-            parquet_root = data_root / "parquet" / "klines"
-            data_root.mkdir(parents=True, exist_ok=True)
-            parquet_root.mkdir(parents=True, exist_ok=True)
-            store = ParquetKlineStore(parquet_root)
-            _mark_storage_ready(app, "parquet")
-            repository = DuckDbRepository(data_root / "catalog.duckdb", parquet_root)
-            repository.initialize()
-            repository.interrupt_running_jobs()
-            worker = CollectionWorker(
-                repository=repository,
-                store=store,
-                executor=executor,
-                on_storage_failure=lambda component: _mark_storage_unavailable(app, component),
+            storage_executor = SerializedStorageExecutor(
+                app.state.storage_health,
+                lambda component: _mark_storage_unavailable(app, component),
             )
-            service = CollectionService(
-                repository,
-                on_job_created=worker.notify,
-                on_storage_failure=lambda component: _mark_storage_unavailable(app, component),
-            )
-            worker.start()
-            app.state.repository = repository
-            app.state.store = store
-            app.state.parquet_store = store
-            app.state.service = service
-            app.state.collection_service = service
-            app.state.worker = worker
-            app.state.collection_worker = worker
-            _mark_storage_ready(app, "duckdb")
-        except Exception:  # noqa: BLE001 - storage failure must not prevent liveness.
-            _mark_storage_unavailable(app, "duckdb")
-            app.state.repository = None
-            app.state.store = None
-            app.state.parquet_store = None
-            app.state.service = None
-            app.state.collection_service = None
-            app.state.worker = None
-            app.state.collection_worker = None
-            if repository is not None:
-                try:
-                    repository.close()
-                except Exception:  # noqa: BLE001,S110 - storage failure must not block liveness.
-                    pass
-        if collection_config.schedule.enabled and app.state.collection_service is not None:
-            scheduler = CollectionScheduler(
-                collection_config.schedule,
-                app.state.collection_service,
-                market_service=app.state.market_service,
-            )
-            scheduler.start()
-            app.state.collection_scheduler = scheduler
-        try:
-            await executor.call("connect")
-        except (SdkAuthenticationError, SdkUnavailableError, SdkUpstreamError, SdkTimeoutError):
-            pass
-        hub = RealtimeHub(realtime_config.client_queue_size)
-        app.state.realtime_hub = hub
-        app.state.realtime_runner = None
-        run_subscription = getattr(configured_gateway, "run_subscription", None)
-        if realtime_config.enabled and callable(run_subscription):
-            runner = SubscriptionRunner(
-                configured_gateway,
-                realtime_config.codes,
-                realtime_config.periods,
-                hub,
-                asyncio.get_running_loop(),
-                ingress_queue_size=realtime_config.ingress_queue_size,
-            )
-            runner.start()
-            app.state.realtime_runner = runner
-        try:
+            app.state.storage_executor = storage_executor
+            try:
+                data_root = Path(configured_settings.data_root)
+                parquet_root = data_root / "parquet" / "klines"
+                data_root.mkdir(parents=True, exist_ok=True)
+                parquet_root.mkdir(parents=True, exist_ok=True)
+                store = ParquetKlineStore(parquet_root)
+                _mark_storage_ready(app, "parquet")
+                repository = DuckDbRepository(data_root / "catalog.duckdb", parquet_root)
+                repository.initialize()
+                repository.interrupt_running_jobs()
+            except Exception:  # noqa: BLE001 - storage failure must not prevent liveness.
+                _mark_storage_unavailable(app, "duckdb")
+            else:
+                loop = asyncio.get_running_loop()
+                worker = CollectionWorker(
+                    repository=repository,
+                    store=store,
+                    executor=executor,
+                    storage_health=app.state.storage_health,
+                    storage_executor=storage_executor,
+                    max_query_days=configured_settings.max_query_days,
+                    on_storage_failure=lambda component: _mark_storage_unavailable(app, component),
+                )
+                service = CollectionService(
+                    repository,
+                    on_job_created=lambda: loop.call_soon_threadsafe(worker.notify),
+                    storage_health=app.state.storage_health,
+                    on_storage_failure=lambda component: _mark_storage_unavailable(app, component),
+                )
+                app.state.repository = repository
+                app.state.store = store
+                app.state.parquet_store = store
+                app.state.service = service
+                app.state.collection_service = service
+                app.state.worker = worker
+                app.state.collection_worker = worker
+                _mark_storage_ready(app, "duckdb")
+                worker.start()
+                if collection_config.schedule.enabled:
+                    scheduler = CollectionScheduler(
+                        collection_config.schedule,
+                        service,
+                        market_service=app.state.market_service,
+                        storage_executor=storage_executor,
+                    )
+                    app.state.collection_scheduler = scheduler
+                    scheduler.start()
+            try:
+                status = await executor.call("connect")
+                connected = status.logged_in
+            except (SdkAuthenticationError, SdkUnavailableError, SdkUpstreamError, SdkTimeoutError):
+                pass
+            hub = RealtimeHub(realtime_config.client_queue_size)
+            app.state.realtime_hub = hub
+            app.state.realtime_runner = None
+            run_subscription = getattr(configured_gateway, "run_subscription", None)
+            if realtime_config.enabled and callable(run_subscription):
+                runner = SubscriptionRunner(
+                    configured_gateway,
+                    realtime_config.codes,
+                    realtime_config.periods,
+                    hub,
+                    asyncio.get_running_loop(),
+                    ingress_queue_size=realtime_config.ingress_queue_size,
+                )
+                app.state.realtime_runner = runner
+                runner.start()
             yield
         finally:
-            runner = app.state.realtime_runner
-            if runner is not None:
-                runner.stop()
-            hub.fail("The market data subscription is unavailable.")
             try:
-                scheduler = app.state.collection_scheduler
+                if runner is not None:
+                    runner.stop()
+                if hub is not None:
+                    hub.fail("The market data subscription is unavailable.")
                 if scheduler is not None:
                     scheduler.shutdown()
-                worker = app.state.collection_worker
                 if worker is not None:
                     try:
-                        await worker.stop(configured_settings.collection_worker_stop_timeout_seconds)
+                        await worker.stop(
+                            configured_settings.collection_worker_stop_timeout_seconds
+                        )
                     except Exception:  # noqa: BLE001,S110 - SDK cleanup must still proceed.
                         pass
-                if not executor.degraded:
+                if connected and not executor.degraded:
                     try:
                         await asyncio.wait_for(
                             executor.call("disconnect"),
@@ -177,7 +187,6 @@ def create_app(
                         pass
             finally:
                 executor.shutdown()
-                repository = app.state.repository
                 _mark_storage_unavailable(app, "duckdb")
                 _mark_storage_unavailable(app, "parquet")
                 app.state.repository = None
@@ -188,11 +197,13 @@ def create_app(
                 app.state.worker = None
                 app.state.collection_worker = None
                 app.state.collection_scheduler = None
-                if repository is not None:
-                    try:
-                        repository.close()
-                    except Exception:  # noqa: BLE001,S110 - cleanup is best effort.
-                        pass
+                if storage_executor is not None:
+                    await storage_executor.shutdown(
+                        repository.close if repository is not None else None,
+                        timeout_seconds=min(
+                            configured_settings.collection_worker_stop_timeout_seconds, 1.0
+                        ),
+                    )
 
     app = FastAPI(lifespan=lifespan)
     app.state.settings = configured_settings
@@ -211,6 +222,7 @@ def create_app(
     app.state.worker = None
     app.state.collection_worker = None
     app.state.collection_scheduler = None
+    app.state.storage_executor = None
 
     @app.middleware("http")
     async def add_request_id(request: Request, call_next):
@@ -241,14 +253,18 @@ def create_app(
 
     @app.exception_handler(SdkUpstreamError)
     async def sdk_upstream(request: Request, _: SdkUpstreamError) -> JSONResponse:
-        return _error_response(request, 502, "sdk_upstream_error", "The market data service failed.")
+        return _error_response(
+            request, 502, "sdk_upstream_error", "The market data service failed."
+        )
 
     @app.exception_handler(SdkAuthenticationError)
     @app.exception_handler(SdkUnavailableError)
     async def sdk_unavailable(
         request: Request, _: SdkAuthenticationError | SdkUnavailableError
     ) -> JSONResponse:
-        return _error_response(request, 503, "sdk_unavailable", "The market data service is unavailable.")
+        return _error_response(
+            request, 503, "sdk_unavailable", "The market data service is unavailable."
+        )
 
     @app.exception_handler(HTTPException)
     @app.exception_handler(StarletteHTTPException)

@@ -13,6 +13,7 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from amazingdata_service.application.collection import CollectionService
 from amazingdata_service.core.config import KlineSchedule
 from amazingdata_service.jobs.models import CollectionRequest
+from amazingdata_service.storage.executor import SerializedStorageExecutor
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -37,11 +38,13 @@ class CollectionScheduler:
         *,
         calendar: Sequence[str] | None = None,
         market_service: CalendarService | None = None,
+        storage_executor: SerializedStorageExecutor | None = None,
     ) -> None:
         self._schedule = schedule
         self._service = service
         self._calendar = calendar
         self._market_service = market_service
+        self._storage_executor = storage_executor
         self._scheduler = AsyncIOScheduler(timezone=ZoneInfo(schedule.timezone))
         self._started = False
         self.last_error: str | None = None
@@ -94,10 +97,17 @@ class CollectionScheduler:
                 raise CalendarUnavailableError("trading calendar is unavailable")
             calendar = await self._market_service.calendar("SH", "str")
             execution_date = datetime.now(ZoneInfo(self._schedule.timezone)).date()
-            self._enqueue_from_calendar(execution_date, calendar)
+            if self._storage_executor is not None:
+                await self._storage_executor.call(
+                    "duckdb", self._enqueue_from_calendar, execution_date, calendar
+                )
+            else:
+                self._enqueue_from_calendar(execution_date, calendar)
             self.last_error = None
         except Exception:  # noqa: BLE001 - scheduled errors must never disclose SDK details.
-            self.last_error = "Scheduled collection skipped because the trading calendar is unavailable."
+            self.last_error = (
+                "Scheduled collection skipped because the trading calendar is unavailable."
+            )
             _LOGGER.warning("%s", self.last_error)
 
     def _enqueue_from_calendar(self, execution_date: date, calendar: Sequence[object]) -> None:

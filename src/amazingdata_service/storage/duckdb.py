@@ -6,7 +6,7 @@ import re
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, time
 from pathlib import Path
 from typing import Self
 from uuid import uuid4
@@ -152,7 +152,11 @@ class DuckDbRepository:
     ) -> CollectionJob:
         """Store non-negative running-job progress counters."""
 
-        if completed_batches < 0 or stored_rows < 0 or (total_batches is not None and total_batches < 0):
+        if (
+            completed_batches < 0
+            or stored_rows < 0
+            or (total_batches is not None and total_batches < 0)
+        ):
             raise ValueError("Collection job progress cannot be negative")
         with self._transaction():
             changed = self._connection.execute(
@@ -240,7 +244,7 @@ class DuckDbRepository:
                  AS source
             JOIN requested_codes USING (code)
             WHERE source.kline_time >= ?
-              AND source.kline_time < ?
+              AND source.kline_time <= ?
               AND source.period = ?
             ORDER BY source.kline_time ASC, source.code ASC
             LIMIT ?
@@ -248,7 +252,7 @@ class DuckDbRepository:
         parameters: list[object] = [
             *requested_codes,
             begin_date,
-            end_date + timedelta(days=1),
+            datetime.combine(end_date, time.max),
             selected_period,
             limit,
         ]

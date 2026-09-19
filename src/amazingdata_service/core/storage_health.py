@@ -57,3 +57,9 @@ class StorageHealth:
 
         self._duckdb_ready = False
         self._parquet_ready = False
+
+    def require_ready(self) -> None:
+        """Reject submissions and claims whenever either storage component is unavailable."""
+
+        if not self.ready:
+            raise StorageUnavailableError("Persistent K-line storage is unavailable")

@@ -4,7 +4,11 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
-from amazingdata_service.core.storage_health import StorageComponent, StorageUnavailableError
+from amazingdata_service.core.storage_health import (
+    StorageComponent,
+    StorageHealth,
+    StorageUnavailableError,
+)
 from amazingdata_service.jobs.models import CollectionJob, CollectionRequest
 from amazingdata_service.storage.duckdb import DuckDbRepository
 from amazingdata_service.storage.parquet import KlinePeriod
@@ -23,15 +27,19 @@ class CollectionService:
         *,
         on_job_created: Callable[[], None] | None = None,
         on_storage_failure: Callable[[StorageComponent], None] | None = None,
+        storage_health: StorageHealth | None = None,
     ) -> None:
         self._repository = repository
         self._on_job_created = on_job_created
         self._on_storage_failure = on_storage_failure
+        self._storage_health = storage_health
 
     def create_kline_job(self, request: CollectionRequest) -> CollectionJob:
         """Validate, persist, and signal a new K-line collection job."""
 
         _validate_request(request)
+        if self._storage_health is not None:
+            self._storage_health.require_ready()
         try:
             job = self._repository.create_job(request)
         except Exception as error:
@@ -44,6 +52,8 @@ class CollectionService:
     def get_job(self, job_id: str) -> CollectionJob | None:
         """Return the durable state for one collection job."""
 
+        if self._storage_health is not None:
+            self._storage_health.require_ready()
         try:
             return self._repository.get_job(job_id)
         except Exception as error:
@@ -51,6 +61,8 @@ class CollectionService:
             raise StorageUnavailableError("Persistent K-line storage is unavailable") from error
 
     def _report_storage_failure(self, component: StorageComponent) -> None:
+        if self._storage_health is not None:
+            self._storage_health.mark_unavailable(component)
         if self._on_storage_failure is not None:
             self._on_storage_failure(component)
 
