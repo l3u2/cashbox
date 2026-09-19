@@ -4,19 +4,18 @@ from __future__ import annotations
 
 import asyncio
 import threading
-from dataclasses import dataclass
+from collections.abc import Sequence
+from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime
-from pathlib import Path
 
 import pytest
 
 from amazingdata_service.application.collection import CollectionService, InvalidCollectionRequest
-from amazingdata_service.jobs.models import CollectionRequest, JobStatus
+from amazingdata_service.jobs.models import CollectionJob, CollectionRequest, JobStatus
 from amazingdata_service.jobs.worker import CollectionWorker
 from amazingdata_service.sdk.executor import SerializedSdkExecutor
 from amazingdata_service.sdk.ports import KlineQuery, KlineRow
-from amazingdata_service.storage.duckdb import DuckDbRepository
-from amazingdata_service.storage.parquet import ParquetKlineStore
+from amazingdata_service.storage.parquet import WriteResult
 
 
 class CollectionGateway:
@@ -74,10 +73,102 @@ class BlockingCollectionGateway(CollectionGateway):
         ]
 
 
+class InMemoryJobRepository:
+    """Model the worker's durable job state transitions without DuckDB or filesystem I/O."""
+
+    def __init__(self) -> None:
+        self._jobs: dict[str, CollectionJob] = {}
+        self._next_id = 1
+
+    def create_job(self, request: CollectionRequest) -> CollectionJob:
+        job = CollectionJob(
+            id=f"job-{self._next_id}",
+            request=request,
+            status=JobStatus.PENDING,
+            total_batches=0,
+            completed_batches=0,
+            stored_rows=0,
+            created_at=datetime(2026, 9, 19, tzinfo=UTC),
+            started_at=None,
+            finished_at=None,
+            error_summary=None,
+        )
+        self._next_id += 1
+        self._jobs[job.id] = job
+        return job
+
+    def claim_next_job(self) -> CollectionJob | None:
+        job = next((job for job in self._jobs.values() if job.status is JobStatus.PENDING), None)
+        if job is None:
+            return None
+        return self._replace(job, status=JobStatus.RUNNING, started_at=datetime.now(UTC))
+
+    def set_progress(
+        self,
+        job_id: str,
+        *,
+        completed_batches: int,
+        stored_rows: int,
+        total_batches: int | None = None,
+    ) -> CollectionJob:
+        job = self._running_job(job_id)
+        return self._replace(
+            job,
+            total_batches=job.total_batches if total_batches is None else total_batches,
+            completed_batches=completed_batches,
+            stored_rows=stored_rows,
+        )
+
+    def succeed_job(self, job_id: str) -> CollectionJob:
+        job = self._running_job(job_id)
+        return self._replace(job, status=JobStatus.SUCCEEDED, finished_at=datetime.now(UTC))
+
+    def fail_job(self, job_id: str, error_type: str) -> CollectionJob:
+        job = self._running_job(job_id)
+        return self._replace(
+            job,
+            status=JobStatus.FAILED,
+            finished_at=datetime.now(UTC),
+            error_summary=f"{error_type}: Collection failed.",
+        )
+
+    def get_job(self, job_id: str) -> CollectionJob | None:
+        return self._jobs.get(job_id)
+
+    def _running_job(self, job_id: str) -> CollectionJob:
+        job = self._jobs[job_id]
+        if job.status is not JobStatus.RUNNING:
+            raise ValueError("Collection job is not running")
+        return job
+
+    def _replace(self, job: CollectionJob, **changes: object) -> CollectionJob:
+        updated = replace(job, **changes)
+        self._jobs[job.id] = updated
+        return updated
+
+
+class InMemoryKlineStore:
+    """Track K-line keys and inserted-row counts without writing Parquet."""
+
+    def __init__(self) -> None:
+        self._rows: dict[tuple[str, datetime, str], KlineRow] = {}
+
+    def upsert(self, rows: Sequence[KlineRow]) -> WriteResult:
+        incoming = {(row.code, row.kline_time, row.period): row for row in rows}
+        inserted_rows = len(set(incoming) - set(self._rows))
+        self._rows.update(incoming)
+        partitions = {(row.period, row.kline_time.date()) for row in incoming.values()}
+        return WriteResult(
+            partitions=len(partitions),
+            inserted_rows=inserted_rows,
+            total_rows=len(self._rows),
+        )
+
+
 @dataclass
 class Dependencies:
-    repository: DuckDbRepository
-    store: ParquetKlineStore
+    repository: InMemoryJobRepository
+    store: InMemoryKlineStore
     gateway: CollectionGateway
     executor: SerializedSdkExecutor
 
@@ -86,18 +177,15 @@ class Dependencies:
 
 
 @pytest.fixture
-def dependencies(tmp_path: Path) -> Dependencies:
-    root = tmp_path / "parquet" / "klines"
-    repository = DuckDbRepository(tmp_path / "catalog.duckdb", root)
-    repository.initialize()
+def dependencies() -> Dependencies:
+    repository = InMemoryJobRepository()
     gateway = CollectionGateway()
     executor = SerializedSdkExecutor(gateway, timeout_seconds=1)
-    value = Dependencies(repository, ParquetKlineStore(root), gateway, executor)
+    value = Dependencies(repository, InMemoryKlineStore(), gateway, executor)
     try:
         yield value
     finally:
         executor.shutdown()
-        repository.close()
 
 
 def request(
@@ -109,6 +197,13 @@ def request(
     batch_size: int = 50,
 ) -> CollectionRequest:
     return CollectionRequest(codes, begin_date, end_date, period, batch_size)
+
+
+def test_dependencies_use_in_memory_storage_doubles(dependencies: Dependencies) -> None:
+    """Default worker tests must not create DuckDB connections or Parquet files."""
+
+    assert type(dependencies.repository) is InMemoryJobRepository
+    assert type(dependencies.store) is InMemoryKlineStore
 
 
 @pytest.mark.asyncio
@@ -124,6 +219,22 @@ async def test_worker_batches_fetches_updates_progress_and_succeeds(dependencies
     assert saved is not None
     assert saved.status is JobStatus.SUCCEEDED
     assert (saved.total_batches, saved.completed_batches, saved.stored_rows) == (2, 2, 3)
+
+
+@pytest.mark.asyncio
+async def test_worker_claims_queued_jobs_in_fifo_order(dependencies: Dependencies) -> None:
+    """A later pending job must not run before the first enqueued job."""
+
+    first = dependencies.repository.create_job(request(codes=("FIRST.SH",)))
+    second = dependencies.repository.create_job(request(codes=("SECOND.SH",)))
+    worker = CollectionWorker(**dependencies.as_kwargs())
+
+    assert await worker.run_once() is True
+    assert await worker.run_once() is True
+
+    assert dependencies.gateway.queries == [("FIRST.SH",), ("SECOND.SH",)]
+    assert dependencies.repository.get_job(first.id).status is JobStatus.SUCCEEDED  # type: ignore[union-attr]
+    assert dependencies.repository.get_job(second.id).status is JobStatus.SUCCEEDED  # type: ignore[union-attr]
 
 
 @pytest.mark.asyncio
@@ -260,15 +371,13 @@ async def test_worker_does_not_lose_a_notification_after_an_empty_claim(
 
 
 @pytest.mark.asyncio
-async def test_worker_stop_prevents_further_claims_and_cancels_a_timed_out_batch(tmp_path: Path) -> None:
+async def test_worker_stop_prevents_further_claims_and_cancels_a_timed_out_batch() -> None:
     """Stopping during a blocking SDK batch must leave later jobs unclaimed and degrade the executor."""
 
-    root = tmp_path / "parquet" / "klines"
-    repository = DuckDbRepository(tmp_path / "catalog.duckdb", root)
-    repository.initialize()
+    repository = InMemoryJobRepository()
     gateway = BlockingCollectionGateway()
     executor = SerializedSdkExecutor(gateway, timeout_seconds=10)
-    worker = CollectionWorker(repository=repository, store=ParquetKlineStore(root), executor=executor)
+    worker = CollectionWorker(repository=repository, store=InMemoryKlineStore(), executor=executor)
     first = repository.create_job(request(codes=("A.SH",), batch_size=1))
     second = repository.create_job(request(codes=("B.SH",), batch_size=1))
     worker.start()
@@ -282,19 +391,16 @@ async def test_worker_stop_prevents_further_claims_and_cancels_a_timed_out_batch
     finally:
         gateway.release.set()
         executor.shutdown()
-        repository.close()
 
 
 @pytest.mark.asyncio
-async def test_worker_stop_finishes_only_the_active_batch(tmp_path: Path) -> None:
+async def test_worker_stop_finishes_only_the_active_batch() -> None:
     """Stopping during batch one must not begin batch two of the already claimed job."""
 
-    root = tmp_path / "parquet" / "klines"
-    repository = DuckDbRepository(tmp_path / "catalog.duckdb", root)
-    repository.initialize()
+    repository = InMemoryJobRepository()
     gateway = BlockingCollectionGateway()
     executor = SerializedSdkExecutor(gateway, timeout_seconds=10)
-    worker = CollectionWorker(repository=repository, store=ParquetKlineStore(root), executor=executor)
+    worker = CollectionWorker(repository=repository, store=InMemoryKlineStore(), executor=executor)
     job = repository.create_job(request(codes=("A.SH", "B.SH"), batch_size=1))
     worker.start()
     try:
@@ -312,4 +418,3 @@ async def test_worker_stop_finishes_only_the_active_batch(tmp_path: Path) -> Non
     finally:
         gateway.release.set()
         executor.shutdown()
-        repository.close()
