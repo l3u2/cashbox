@@ -310,6 +310,26 @@ async def test_worker_parquet_failure_downgrades_only_parquet_health(
     assert health.ready is False
 
 
+@pytest.mark.asyncio
+async def test_worker_storage_failure_stops_later_claims(
+    dependencies: Dependencies, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first = dependencies.repository.create_job(request(codes=("FIRST.SH",)))
+    second = dependencies.repository.create_job(request(codes=("SECOND.SH",)))
+
+    def fail_write(rows):
+        raise StorageWriteError("private storage path")
+
+    monkeypatch.setattr(dependencies.store, "upsert", fail_write)
+    worker = CollectionWorker(**dependencies.as_kwargs())
+
+    assert await worker.run_once() is True
+    assert await worker.run_once() is False
+    assert dependencies.gateway.queries == [("FIRST.SH",)]
+    assert dependencies.repository.get_job(first.id).status is JobStatus.FAILED  # type: ignore[union-attr]
+    assert dependencies.repository.get_job(second.id).status is JobStatus.PENDING  # type: ignore[union-attr]
+
+
 @pytest.mark.parametrize(
     "invalid_request",
     [

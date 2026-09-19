@@ -61,8 +61,7 @@ class CollectionWorker:
 
         if timeout_seconds < 0:
             raise ValueError("timeout_seconds must not be negative")
-        self._accepting_claims = False
-        self._wake_event.set()
+        self._stop_accepting_claims()
         task = self._task
         if task is None:
             return
@@ -84,6 +83,7 @@ class CollectionWorker:
             job = self._repository.claim_next_job()
         except Exception:  # noqa: BLE001 - a repository adapter failure must stop claims safely.
             self._report_storage_failure("duckdb")
+            self._stop_accepting_claims()
             return False
         if job is None:
             return False
@@ -93,6 +93,7 @@ class CollectionWorker:
             raise
         except _StorageFailure as error:
             self._fail_job(job.id, error.error_type)
+            self._stop_accepting_claims()
         except Exception as error:  # noqa: BLE001 - dependencies expose broad failure types.
             self._fail_job(job.id, type(error).__name__)
         return True
@@ -173,10 +174,15 @@ class CollectionWorker:
             self._repository.fail_job(job_id, error_type)
         except Exception:  # noqa: BLE001 - a failed status write is a storage outage.
             self._report_storage_failure("duckdb")
+            self._stop_accepting_claims()
 
     def _report_storage_failure(self, component: StorageComponent) -> None:
         if self._on_storage_failure is not None:
             self._on_storage_failure(component)
+
+    def _stop_accepting_claims(self) -> None:
+        self._accepting_claims = False
+        self._wake_event.set()
 
 
 def _batches(codes: tuple[str, ...], batch_size: int) -> Iterator[tuple[str, ...]]:
