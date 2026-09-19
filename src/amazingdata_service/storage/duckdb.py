@@ -28,7 +28,7 @@ class DuckDbRepository:
         self._database_path = Path(database_path)
         self._parquet_root = Path(parquet_root).resolve(strict=False)
         self._parquet_glob_sql = _sql_string_literal(
-            (self._parquet_root / "period=*" / "trade_date=*" / "*.parquet").as_posix()
+            (self._parquet_root / "period=*" / "trade_date=*" / "data.parquet").as_posix()
         )
         self._lock = threading.RLock()
         self._connection = duckdb.connect(str(self._database_path))
@@ -219,6 +219,7 @@ class DuckDbRepository:
             return []
         if any(not isinstance(code, str) for code in codes):
             raise ValueError("K-line codes must be strings")
+        requested_codes = tuple(dict.fromkeys(codes))
         if end_date < begin_date:
             raise ValueError("K-line end date must not precede begin date")
         if limit < 1:
@@ -227,10 +228,10 @@ class DuckDbRepository:
             selected_period = KlinePeriod(period).value
         except ValueError as error:
             raise ValueError("K-line period is unsupported") from error
-        if not any(self._parquet_root.glob("period=*/trade_date=*/*.parquet")):
+        if not any(self._parquet_root.glob("period=*/trade_date=*/data.parquet")):
             return []
 
-        code_values = ", ".join("(?)" for _ in codes)
+        code_values = ", ".join("(?)" for _ in requested_codes)
         sql = f"""
             WITH requested_codes(code) AS (VALUES {code_values})
             SELECT source.code, source.kline_time, source.open, source.high, source.low,
@@ -244,7 +245,13 @@ class DuckDbRepository:
             ORDER BY source.kline_time ASC, source.code ASC
             LIMIT ?
         """
-        parameters: list[object] = [*codes, begin_date, end_date + timedelta(days=1), selected_period, limit]
+        parameters: list[object] = [
+            *requested_codes,
+            begin_date,
+            end_date + timedelta(days=1),
+            selected_period,
+            limit,
+        ]
         with self._lock:
             self._require_open()
             records = self._connection.execute(sql, parameters).fetchall()

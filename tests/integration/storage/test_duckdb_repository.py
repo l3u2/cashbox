@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import UTC, date, datetime
 from pathlib import Path
+from shutil import copyfile
 
 import pytest
 
@@ -138,6 +139,66 @@ def test_query_klines_keeps_injection_like_codes_bound(repository: DuckDbReposit
     )
 
     assert [row.code for row in rows] == [injected_code]
+
+
+def test_query_klines_ignores_valid_writer_temp_parquet(repository: DuckDbRepository, tmp_path: Path) -> None:
+    root = tmp_path / "parquet" / "klines"
+    store = ParquetKlineStore(root)
+    store.upsert([kline(code="600000.SH", when="2026-09-18T15:00:00")])
+    partition = root / "period=day" / "trade_date=2026-09-18"
+    copyfile(partition / "data.parquet", partition / "data.writer.tmp.parquet")
+
+    rows = repository.query_klines(
+        codes=("600000.SH",),
+        begin_date=date(2026, 9, 18),
+        end_date=date(2026, 9, 18),
+        period="day",
+        limit=100,
+    )
+
+    assert [row.code for row in rows] == ["600000.SH"]
+
+
+def test_query_klines_ignores_partial_writer_temp_parquet(
+    repository: DuckDbRepository, tmp_path: Path
+) -> None:
+    root = tmp_path / "parquet" / "klines"
+    store = ParquetKlineStore(root)
+    store.upsert([kline(code="600000.SH", when="2026-09-18T15:00:00")])
+    partial_path = root / "period=day" / "trade_date=2026-09-18" / "data.writer.tmp.parquet"
+    partial_path.write_bytes(b"not a parquet file")
+
+    rows = repository.query_klines(
+        codes=("600000.SH",),
+        begin_date=date(2026, 9, 18),
+        end_date=date(2026, 9, 18),
+        period="day",
+        limit=100,
+    )
+
+    assert [row.code for row in rows] == ["600000.SH"]
+
+
+def test_query_klines_deduplicates_requested_codes_before_limit(
+    repository: DuckDbRepository, tmp_path: Path
+) -> None:
+    store = ParquetKlineStore(tmp_path / "parquet" / "klines")
+    store.upsert(
+        [
+            kline(code="600000.SH", when="2026-09-18T09:30:00"),
+            kline(code="000001.SZ", when="2026-09-18T09:31:00"),
+        ]
+    )
+
+    rows = repository.query_klines(
+        codes=("600000.SH", "600000.SH", "000001.SZ"),
+        begin_date=date(2026, 9, 18),
+        end_date=date(2026, 9, 18),
+        period="day",
+        limit=2,
+    )
+
+    assert [row.code for row in rows] == ["600000.SH", "000001.SZ"]
 
 
 def test_query_klines_returns_empty_when_root_has_no_parquet(repository: DuckDbRepository) -> None:
