@@ -1,0 +1,11 @@
+.env
+.venv/
+tmp/
+data/
+runtime/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+*.py[cod]
+AmazingData开发手册.pdf
+
