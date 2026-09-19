@@ -1,0 +1,349 @@
+"""DuckDB persistence for collection jobs and stored K-line reads."""
+
+from __future__ import annotations
+
+import re
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
+from typing import Self
+from uuid import uuid4
+
+import duckdb
+
+from amazingdata_service.jobs.models import CollectionJob, CollectionRequest, JobStatus
+from amazingdata_service.sdk.ports import KlineRow
+from amazingdata_service.storage.parquet import KlinePeriod
+
+_GENERIC_FAILURE = "Collection failed."
+_ERROR_TYPE = re.compile(r"[A-Za-z_][A-Za-z0-9_.]{0,199}")
+
+
+class DuckDbRepository:
+    """Thread-safe repository backed by one local DuckDB connection."""
+
+    def __init__(self, database_path: Path, parquet_root: Path) -> None:
+        self._database_path = Path(database_path)
+        self._parquet_root = Path(parquet_root).resolve(strict=False)
+        self._parquet_glob_sql = _sql_string_literal(
+            (self._parquet_root / "period=*" / "trade_date=*" / "*.parquet").as_posix()
+        )
+        self._lock = threading.RLock()
+        self._connection = duckdb.connect(str(self._database_path))
+        self._closed = False
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, exc_type: object, exc_value: object, traceback: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        """Release the database connection. This operation is idempotent."""
+
+        with self._lock:
+            if not self._closed:
+                self._connection.close()
+                self._closed = True
+
+    def initialize(self) -> None:
+        """Create persistent storage tables when they do not already exist."""
+
+        with self._lock:
+            self._require_open()
+            self._connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS collection_jobs (
+                    id VARCHAR PRIMARY KEY,
+                    request_json VARCHAR NOT NULL,
+                    status VARCHAR NOT NULL CHECK (status IN (
+                        'pending', 'running', 'succeeded', 'failed', 'interrupted'
+                    )),
+                    total_batches BIGINT NOT NULL DEFAULT 0 CHECK (total_batches >= 0),
+                    completed_batches BIGINT NOT NULL DEFAULT 0 CHECK (completed_batches >= 0),
+                    stored_rows BIGINT NOT NULL DEFAULT 0 CHECK (stored_rows >= 0),
+                    created_at TIMESTAMPTZ NOT NULL,
+                    started_at TIMESTAMPTZ,
+                    finished_at TIMESTAMPTZ,
+                    error_summary VARCHAR
+                )
+                """
+            )
+
+    def create_job(self, request: CollectionRequest) -> CollectionJob:
+        """Persist a pending job with a UUID identifier."""
+
+        now = _utc_now()
+        job = CollectionJob(
+            id=str(uuid4()),
+            request=request,
+            status=JobStatus.PENDING,
+            total_batches=0,
+            completed_batches=0,
+            stored_rows=0,
+            created_at=now,
+            started_at=None,
+            finished_at=None,
+            error_summary=None,
+        )
+        with self._lock:
+            self._require_open()
+            self._connection.execute(
+                """
+                INSERT INTO collection_jobs (
+                    id, request_json, status, total_batches, completed_batches, stored_rows,
+                    created_at, started_at, finished_at, error_summary
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    job.id,
+                    request.to_json(),
+                    job.status.value,
+                    job.total_batches,
+                    job.completed_batches,
+                    job.stored_rows,
+                    job.created_at,
+                    None,
+                    None,
+                    None,
+                ],
+            )
+        return job
+
+    def claim_next_job(self) -> CollectionJob | None:
+        """Atomically claim the oldest pending job, if one exists."""
+
+        with self._transaction():
+            row = self._connection.execute(
+                """
+                SELECT id FROM collection_jobs
+                WHERE status = ?
+                ORDER BY created_at ASC, id ASC
+                LIMIT 1
+                """,
+                [JobStatus.PENDING.value],
+            ).fetchone()
+            if row is None:
+                return None
+            job_id = row[0]
+            now = _utc_now()
+            changed = self._connection.execute(
+                """
+                UPDATE collection_jobs
+                SET status = ?, started_at = ?
+                WHERE id = ? AND status = ?
+                RETURNING id
+                """,
+                [JobStatus.RUNNING.value, now, job_id, JobStatus.PENDING.value],
+            ).fetchone()
+            if changed is None:
+                return None
+            return self._get_job(job_id)
+
+    def set_progress(
+        self,
+        job_id: str,
+        *,
+        completed_batches: int,
+        stored_rows: int,
+        total_batches: int | None = None,
+    ) -> CollectionJob:
+        """Store non-negative running-job progress counters."""
+
+        if completed_batches < 0 or stored_rows < 0 or (total_batches is not None and total_batches < 0):
+            raise ValueError("Collection job progress cannot be negative")
+        with self._transaction():
+            changed = self._connection.execute(
+                """
+                UPDATE collection_jobs
+                SET total_batches = COALESCE(?, total_batches),
+                    completed_batches = ?,
+                    stored_rows = ?
+                WHERE id = ? AND status = ?
+                RETURNING id
+                """,
+                [total_batches, completed_batches, stored_rows, job_id, JobStatus.RUNNING.value],
+            ).fetchone()
+            if changed is None:
+                raise ValueError("Collection job is not running")
+            job = self._get_job(job_id)
+            assert job is not None
+            return job
+
+    def succeed_job(self, job_id: str) -> CollectionJob:
+        """Mark a running job successfully completed."""
+
+        return self._finish_job(job_id, JobStatus.SUCCEEDED, None)
+
+    def fail_job(self, job_id: str, error_type: str) -> CollectionJob:
+        """Mark a running job failed without persisting exception details."""
+
+        return self._finish_job(job_id, JobStatus.FAILED, _generic_error_summary(error_type))
+
+    def interrupt_running_jobs(self) -> int:
+        """Mark jobs left running by a previous process as interrupted."""
+
+        with self._transaction():
+            rows = self._connection.execute(
+                """
+                UPDATE collection_jobs
+                SET status = ?, finished_at = ?
+                WHERE status = ?
+                RETURNING id
+                """,
+                [JobStatus.INTERRUPTED.value, _utc_now(), JobStatus.RUNNING.value],
+            ).fetchall()
+            return len(rows)
+
+    def get_job(self, job_id: str) -> CollectionJob | None:
+        """Return a job by ID, or ``None`` when it is absent."""
+
+        with self._lock:
+            self._require_open()
+            return self._get_job(job_id)
+
+    def query_klines(
+        self,
+        *,
+        codes: tuple[str, ...],
+        begin_date: date,
+        end_date: date,
+        period: str,
+        limit: int,
+    ) -> list[KlineRow]:
+        """Read stored K-lines using bound user values and an internal Parquet path."""
+
+        if not codes:
+            return []
+        if any(not isinstance(code, str) for code in codes):
+            raise ValueError("K-line codes must be strings")
+        if end_date < begin_date:
+            raise ValueError("K-line end date must not precede begin date")
+        if limit < 1:
+            raise ValueError("K-line limit must be positive")
+        try:
+            selected_period = KlinePeriod(period).value
+        except ValueError as error:
+            raise ValueError("K-line period is unsupported") from error
+        if not any(self._parquet_root.glob("period=*/trade_date=*/*.parquet")):
+            return []
+
+        code_values = ", ".join("(?)" for _ in codes)
+        sql = f"""
+            WITH requested_codes(code) AS (VALUES {code_values})
+            SELECT source.code, source.kline_time, source.open, source.high, source.low,
+                   source.close, source.volume, source.amount, source.period
+            FROM read_parquet({self._parquet_glob_sql}, hive_partitioning = true, union_by_name = true)
+                 AS source
+            JOIN requested_codes USING (code)
+            WHERE source.kline_time >= ?
+              AND source.kline_time < ?
+              AND source.period = ?
+            ORDER BY source.kline_time ASC, source.code ASC
+            LIMIT ?
+        """
+        parameters: list[object] = [*codes, begin_date, end_date + timedelta(days=1), selected_period, limit]
+        with self._lock:
+            self._require_open()
+            records = self._connection.execute(sql, parameters).fetchall()
+        return [
+            KlineRow(
+                code=record[0],
+                kline_time=record[1],
+                open=record[2],
+                high=record[3],
+                low=record[4],
+                close=record[5],
+                volume=record[6],
+                amount=record[7],
+                period=record[8],
+            )
+            for record in records
+        ]
+
+    def _finish_job(
+        self, job_id: str, status: JobStatus, error_summary: str | None
+    ) -> CollectionJob:
+        with self._transaction():
+            changed = self._connection.execute(
+                """
+                UPDATE collection_jobs
+                SET status = ?, finished_at = ?, error_summary = ?
+                WHERE id = ? AND status = ?
+                RETURNING id
+                """,
+                [status.value, _utc_now(), error_summary, job_id, JobStatus.RUNNING.value],
+            ).fetchone()
+            if changed is None:
+                raise ValueError("Collection job is not running")
+            job = self._get_job(job_id)
+            assert job is not None
+            return job
+
+    def _get_job(self, job_id: str) -> CollectionJob | None:
+        row = self._connection.execute(
+            """
+            SELECT id, request_json, status, total_batches, completed_batches, stored_rows,
+                   created_at, started_at, finished_at, error_summary
+            FROM collection_jobs
+            WHERE id = ?
+            """,
+            [job_id],
+        ).fetchone()
+        if row is None:
+            return None
+        return CollectionJob(
+            id=row[0],
+            request=CollectionRequest.from_json(row[1]),
+            status=JobStatus(row[2]),
+            total_batches=row[3],
+            completed_batches=row[4],
+            stored_rows=row[5],
+            created_at=_as_utc(row[6]),
+            started_at=_as_utc(row[7]) if row[7] is not None else None,
+            finished_at=_as_utc(row[8]) if row[8] is not None else None,
+            error_summary=row[9],
+        )
+
+    @contextmanager
+    def _transaction(self) -> Iterator[None]:
+        with self._lock:
+            self._require_open()
+            self._connection.execute("BEGIN TRANSACTION")
+            try:
+                yield
+            except BaseException:
+                self._connection.execute("ROLLBACK")
+                raise
+            else:
+                self._connection.execute("COMMIT")
+
+    def _require_open(self) -> None:
+        if self._closed:
+            raise RuntimeError("DuckDbRepository is closed")
+
+
+def _sql_string_literal(value: str) -> str:
+    """Return an escaped SQL literal for a repository-owned file glob."""
+
+    return "'" + value.replace("'", "''") + "'"
+
+
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
+def _as_utc(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value.replace(tzinfo=UTC)
+    return value.astimezone(UTC)
+
+
+def _generic_error_summary(error_type: str) -> str:
+    """Keep only a safe exception class name, never exception text or secrets."""
+
+    if _ERROR_TYPE.fullmatch(error_type):
+        return f"{error_type}: {_GENERIC_FAILURE}"[:500]
+    return _GENERIC_FAILURE
