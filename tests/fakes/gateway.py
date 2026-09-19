@@ -15,6 +15,7 @@ class FakeGateway:
         self.logged_in = logged_in
         self.error = error
         self.connect_calls = 0
+        self.disconnect_calls = 0
 
     def connect(self) -> GatewayStatus:
         self.connect_calls += 1
@@ -30,6 +31,11 @@ class FakeGateway:
             version="fake-1.1.9" if self.logged_in else None,
             detail=None,
         )
+
+    def disconnect(self) -> None:
+        if self.logged_in:
+            self.disconnect_calls += 1
+            self.logged_in = False
 
     def get_securities(self, security_type: str) -> list[dict[str, Any]]:
         self._raise_error()

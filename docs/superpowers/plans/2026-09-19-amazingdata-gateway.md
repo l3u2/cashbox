@@ -577,7 +577,7 @@ The live test must skip unless `AMAZINGDATA_RUN_LIVE=1`, query only readiness/lo
 Install the supplied private wheel into the project environment during execution with:
 
 ```powershell
-.\.venv\Scripts\python.exe -m pip install "E:\Download\Google\星耀数智\AmazingData\AmazingData-1.1.9-cp311-none-any.whl"
+.\.venv\Scripts\python.exe -m pip install "<AmazingData-cp311-wheel-path>"
 ```
 
 Do not put this workstation-specific source path in `pyproject.toml`, `.env.example`, or the operator-facing README.

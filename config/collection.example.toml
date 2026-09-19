@@ -14,3 +14,5 @@ enabled = false
 codes = []
 periods = []
 client_queue_size = 100
+# Bounded SDK-thread ingress, independent of each WebSocket client's queue.
+ingress_queue_size = 1000

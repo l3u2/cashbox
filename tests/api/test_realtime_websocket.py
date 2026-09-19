@@ -257,7 +257,7 @@ def test_websocket_streams_matching_events_and_unregisters_on_disconnect(tmp_pat
                 "type": "snapshot",
                 "code": "600000.SH",
                 "period": "snapshot",
-                "timestamp": "2026-09-19T09:30:00Z",
+                "timestamp": "2026-09-19T17:30:00",
                 "data": {"last": 7},
             }
             assert app.state.realtime_hub.client_count == 1

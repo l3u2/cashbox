@@ -73,3 +73,69 @@ async def test_executor_runs_at_most_one_sdk_call_at_a_time() -> None:
     finally:
         gateway.release.set()
         executor.shutdown(wait=True)
+
+
+@pytest.mark.asyncio
+async def test_cancelling_running_call_degrades_and_rejects_later_work() -> None:
+    from amazingdata_service.core.errors import SdkUnavailableError
+    from amazingdata_service.sdk.executor import SerializedSdkExecutor
+
+    gateway = SerialGateway()
+    executor = SerializedSdkExecutor(gateway, timeout_seconds=5)
+    task = asyncio.create_task(executor.call("get_calendar", "SH", "str"))
+    try:
+        assert await asyncio.to_thread(gateway.started.wait, 1)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert executor.degraded is True
+        with pytest.raises(SdkUnavailableError):
+            await executor.call("get_calendar", "SZ", "str")
+        await asyncio.wait_for(asyncio.to_thread(executor.shutdown), timeout=0.2)
+        assert gateway.running == 1
+    finally:
+        gateway.release.set()
+        executor.shutdown(wait=True)
+
+
+@pytest.mark.asyncio
+async def test_shutdown_does_not_wait_for_timed_out_worker() -> None:
+    from amazingdata_service.core.errors import SdkTimeoutError, SdkUnavailableError
+    from amazingdata_service.sdk.executor import SerializedSdkExecutor
+
+    gateway = SerialGateway()
+    executor = SerializedSdkExecutor(gateway, timeout_seconds=0.01)
+    try:
+        with pytest.raises(SdkTimeoutError):
+            await executor.call("get_calendar", "SH", "str")
+        await asyncio.wait_for(asyncio.to_thread(executor.shutdown), timeout=0.2)
+        assert gateway.running == 1
+        with pytest.raises(SdkUnavailableError):
+            await executor.call("get_calendar", "SZ", "str")
+    finally:
+        gateway.release.set()
+        executor.shutdown(wait=True)
+
+
+@pytest.mark.asyncio
+async def test_cancelling_a_lock_waiter_does_not_degrade_active_work() -> None:
+    from amazingdata_service.sdk.executor import SerializedSdkExecutor
+
+    gateway = SerialGateway()
+    executor = SerializedSdkExecutor(gateway, timeout_seconds=5)
+    first = asyncio.create_task(executor.call("get_calendar", "SH", "str"))
+    try:
+        assert await asyncio.to_thread(gateway.started.wait, 1)
+        waiting = asyncio.create_task(executor.call("get_calendar", "SZ", "str"))
+        await asyncio.sleep(0)
+        waiting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting
+        assert not executor.degraded
+        gateway.release.set()
+        assert await first == ["SH", "str"]
+        assert await executor.call("get_calendar", "SZ", "str") == ["SZ", "str"]
+    finally:
+        gateway.release.set()
+        await asyncio.gather(first, return_exceptions=True)
+        executor.shutdown(wait=True)

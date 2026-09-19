@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-from datetime import UTC
 from typing import Annotated
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
@@ -41,7 +40,7 @@ def _error(code: str, message: str) -> dict[str, dict[str, str]]:
 
 
 def _event_message(event: MarketEvent) -> dict[str, object]:
-    timestamp = event.timestamp.astimezone(UTC).isoformat().replace("+00:00", "Z")
+    timestamp = event.timestamp.isoformat()
     return {
         "type": event.type,
         "code": event.code,

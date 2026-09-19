@@ -6,8 +6,13 @@ import asyncio
 import logging
 import threading
 from dataclasses import dataclass
+from queue import Queue
 
-from amazingdata_service.core.config import RealtimeConfig, load_realtime_config
+from amazingdata_service.core.config import (
+    DEFAULT_REALTIME_INGRESS_QUEUE_SIZE,
+    RealtimeConfig,
+    load_realtime_config,
+)
 from amazingdata_service.sdk.ports import AmazingDataGateway, MarketEvent
 
 
@@ -94,7 +99,10 @@ class SubscriptionRunner:
         periods: tuple[str, ...],
         hub: RealtimeHub,
         loop: asyncio.AbstractEventLoop,
+        ingress_queue_size: int = DEFAULT_REALTIME_INGRESS_QUEUE_SIZE,
     ) -> None:
+        if ingress_queue_size <= 0:
+            raise ValueError("ingress_queue_size must be positive")
         self._gateway = gateway
         self._codes = codes
         self._periods = periods
@@ -105,6 +113,22 @@ class SubscriptionRunner:
         self._active = threading.Event()
         self._failed = False
         self._failure: str | None = None
+        self._ingress: Queue[MarketEvent] = Queue(maxsize=ingress_queue_size)
+        self._ingress_dropped = 0
+        self._wakeup_pending = False
+
+    @property
+    def ingress_dropped(self) -> int:
+        """Count SDK ingress events evicted before reaching the asyncio dispatcher."""
+
+        with self._lock:
+            return self._ingress_dropped
+
+    @property
+    def ingress_queue_depth(self) -> int:
+        """Expose current bounded ingress backlog separately from client queues."""
+
+        return self._ingress.qsize()
 
     @property
     def failed(self) -> bool:
@@ -139,6 +163,8 @@ class SubscriptionRunner:
 
         with self._lock:
             self._active.clear()
+            while not self._ingress.empty():
+                self._ingress.get_nowait()
 
     def _run(self) -> None:
         try:
@@ -149,20 +175,43 @@ class SubscriptionRunner:
                     return
                 self._failed = True
                 self._failure = "The market data subscription is unavailable."
+                self._schedule_dispatch()
             logging.getLogger(__name__).warning("AmazingData subscription runner failed")
-            try:
-                self._loop.call_soon_threadsafe(self._hub.fail, self._failure)
-            except RuntimeError:
-                return
 
     def _emit_from_sdk_thread(self, event: MarketEvent) -> None:
         with self._lock:
             if not self._active.is_set():
                 return
+            if self._ingress.full():
+                self._ingress.get_nowait()
+                self._ingress_dropped += 1
+            self._ingress.put_nowait(event)
+            self._schedule_dispatch()
+
+    def _schedule_dispatch(self) -> None:
+        """Coalesce producer wakeups while holding the ingress state lock."""
+
+        if not self._wakeup_pending:
+            self._wakeup_pending = True
             try:
-                self._loop.call_soon_threadsafe(self._hub.publish, event)
+                self._loop.call_soon_threadsafe(self._dispatch)
             except RuntimeError:
+                self._wakeup_pending = False
+                self._active.clear()
+
+    def _dispatch(self) -> None:
+        """Move at most one bounded batch onto loop-owned client queues per wakeup."""
+
+        with self._lock:
+            self._wakeup_pending = False
+            if not self._active.is_set():
                 return
+            batch = [self._ingress.get_nowait() for _ in range(self._ingress.qsize())]
+            failure = self._failure
+        for event in batch:
+            self._hub.publish(event)
+        if failure is not None:
+            self._hub.fail(failure)
 
 
 __all__ = ["RealtimeConfig", "RealtimeHub", "SubscriptionRunner", "load_realtime_config"]

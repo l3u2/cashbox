@@ -105,7 +105,7 @@ def test_normalize_kline_frames_sorts_same_timestamp_by_code() -> None:
     assert [row.code for row in rows] == ["000001.SZ", "600000.SH"]
 
 
-def test_normalize_kline_frames_normalizes_mixed_timestamp_awareness_to_naive_utc() -> None:
+def test_normalize_kline_frames_normalizes_mixed_timestamp_awareness_to_naive_shanghai() -> None:
     naive_frame = pd.DataFrame(
         [{"open": 1, "high": 2, "low": 1, "close": 2, "volume": 3, "amount": 4}],
         index=pd.to_datetime(["2026-09-18 09:30:00"]),
@@ -119,9 +119,40 @@ def test_normalize_kline_frames_normalizes_mixed_timestamp_awareness_to_naive_ut
 
     assert [(row.code, row.kline_time) for row in rows] == [
         ("NAIVE", datetime(2026, 9, 18, 9, 30)),  # noqa: DTZ001
-        ("UTC", datetime(2026, 9, 18, 9, 31)),  # noqa: DTZ001
+        ("UTC", datetime(2026, 9, 18, 17, 31)),  # noqa: DTZ001
     ]
     assert all(row.kline_time.tzinfo is None for row in rows)
+
+
+@pytest.mark.parametrize("volume", [9007199254740993, "9007199254740993", 9223372036854775807])
+def test_volume_above_float_precision_is_preserved_exactly(volume) -> None:
+    frame = pd.DataFrame([{
+        "kline_time": "2026-09-18 09:30:00", "open": 1, "high": 2,
+        "low": 1, "close": 2, "volume": volume, "amount": 4,
+    }])
+    assert normalize_kline_frames({"600000.SH": frame}, "day")[0].volume == int(volume)
+
+
+@pytest.mark.parametrize("volume", [1.5, "9007199254740993.5", "NaN"])
+def test_fractional_or_invalid_volume_is_rejected(volume) -> None:
+    frame = pd.DataFrame([{
+        "kline_time": "2026-09-18 09:30:00", "open": 1, "high": 2,
+        "low": 1, "close": 2, "volume": volume, "amount": 4,
+    }])
+    with pytest.raises(DataShapeError, match="volume"):
+        normalize_kline_frames({"600000.SH": frame}, "day")
+
+
+def test_mixed_aware_and_naive_rows_preserve_local_trading_dates() -> None:
+    frame = pd.DataFrame([
+        {"kline_time": stamp, "open": 1, "high": 2, "low": 1, "close": 2,
+         "volume": 3, "amount": 4}
+        for stamp in ["2026-09-18T09:30:00", "2026-09-17T18:00:00Z"]
+    ])
+    rows = normalize_kline_frames({"600000.SH": frame}, "day")
+    assert [row.kline_time.isoformat() for row in rows] == [
+        "2026-09-18T02:00:00", "2026-09-18T09:30:00",
+    ]
 
 
 def test_normalize_kline_frames_rejects_missing_ohlcva_columns() -> None:

@@ -18,6 +18,7 @@ from amazingdata_service.application.realtime import RealtimeHub, SubscriptionRu
 from amazingdata_service.core.config import Settings, load_realtime_config
 from amazingdata_service.core.errors import (
     SdkAuthenticationError,
+    SdkError,
     SdkTimeoutError,
     SdkUnavailableError,
     SdkUpstreamError,
@@ -64,6 +65,7 @@ def create_app(
                 realtime_config.periods,
                 hub,
                 asyncio.get_running_loop(),
+                ingress_queue_size=realtime_config.ingress_queue_size,
             )
             runner.start()
             app.state.realtime_runner = runner
@@ -73,7 +75,18 @@ def create_app(
             runner = app.state.realtime_runner
             if runner is not None:
                 runner.stop()
-            executor.shutdown(wait=not executor.degraded)
+            hub.fail("The market data subscription is unavailable.")
+            try:
+                if not executor.degraded:
+                    try:
+                        await asyncio.wait_for(
+                            executor.call("disconnect"),
+                            timeout=min(configured_settings.sdk_timeout_seconds, 1.0),
+                        )
+                    except (SdkError, TimeoutError):
+                        pass
+            finally:
+                executor.shutdown()
 
     app = FastAPI(lifespan=lifespan)
     app.state.settings = configured_settings

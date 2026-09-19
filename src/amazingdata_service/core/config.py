@@ -9,6 +9,7 @@ from typing import Any
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 DEFAULT_REALTIME_CLIENT_QUEUE_SIZE = 100
+DEFAULT_REALTIME_INGRESS_QUEUE_SIZE = 1000
 SUPPORTED_REALTIME_PERIODS = frozenset(
     {
         "snapshot",
@@ -36,6 +37,7 @@ class RealtimeConfig:
     codes: tuple[str, ...]
     periods: tuple[str, ...]
     client_queue_size: int
+    ingress_queue_size: int = DEFAULT_REALTIME_INGRESS_QUEUE_SIZE
 
     @property
     def enabled(self) -> bool:
@@ -58,7 +60,9 @@ def load_realtime_config(path: Path) -> RealtimeConfig:
     if not isinstance(table, Mapping):
         raise TypeError("realtime configuration must be a table")
 
-    unknown_keys = set(table) - {"enabled", "codes", "periods", "client_queue_size"}
+    unknown_keys = set(table) - {
+        "enabled", "codes", "periods", "client_queue_size", "ingress_queue_size"
+    }
     if unknown_keys:
         raise ValueError("realtime configuration contains unsupported keys")
 
@@ -72,11 +76,14 @@ def load_realtime_config(path: Path) -> RealtimeConfig:
     queue_size = table.get("client_queue_size", DEFAULT_REALTIME_CLIENT_QUEUE_SIZE)
     if not isinstance(queue_size, int) or isinstance(queue_size, bool) or queue_size <= 0:
         raise ValueError("realtime client_queue_size must be positive")
+    ingress_size = table.get("ingress_queue_size", DEFAULT_REALTIME_INGRESS_QUEUE_SIZE)
+    if not isinstance(ingress_size, int) or isinstance(ingress_size, bool) or ingress_size <= 0:
+        raise ValueError("realtime ingress_queue_size must be positive")
     if enabled and (not codes or not periods):
         raise ValueError("enabled realtime configuration requires codes and periods")
     if not enabled:
-        return RealtimeConfig((), (), queue_size)
-    return RealtimeConfig(codes, periods, queue_size)
+        return RealtimeConfig((), (), queue_size, ingress_size)
+    return RealtimeConfig(codes, periods, queue_size, ingress_size)
 
 
 def _require_boolean(value: Any, name: str) -> bool:

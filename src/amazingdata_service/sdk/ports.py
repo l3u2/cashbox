@@ -7,6 +7,8 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Any, Protocol
 
+from amazingdata_service.core.time import exchange_local_datetime
+
 
 @dataclass(frozen=True, slots=True)
 class Endpoint:
@@ -43,6 +45,9 @@ class KlineRow:
     amount: float
     period: str
 
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "kline_time", exchange_local_datetime(self.kline_time))
+
 
 @dataclass(frozen=True, slots=True)
 class MarketEvent:
@@ -54,9 +59,14 @@ class MarketEvent:
     timestamp: datetime
     data: Mapping[str, Any]
 
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "timestamp", exchange_local_datetime(self.timestamp))
+
 
 class AmazingDataGateway(Protocol):
     def connect(self) -> GatewayStatus: ...
+
+    def disconnect(self) -> None: ...
 
     def status(self) -> GatewayStatus: ...
 

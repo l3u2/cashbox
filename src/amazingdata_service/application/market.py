@@ -7,7 +7,7 @@ from amazingdata_service.sdk.executor import SerializedSdkExecutor
 from amazingdata_service.sdk.ports import KlineQuery, KlineRow
 
 SECURITY_TYPES = frozenset({"EXTRA_STOCK_A", "EXTRA_INDEX_A", "EXTRA_ETF"})
-MARKETS = frozenset({"SH", "SZ", "BJ", "HK"})
+MARKETS = frozenset({"SH", "SZ", "BJ"})
 CALENDAR_DATA_TYPES = frozenset({"str", "datetime"})
 # Values documented by the local AmazingData 1.1.9 SDK. Keep this mapping outside routes.
 KLINE_PERIODS = frozenset(

@@ -7,7 +7,7 @@ import inspect
 import logging
 import math
 from collections.abc import Callable, Mapping
-from datetime import UTC, date, datetime
+from datetime import date, datetime
 from enum import Enum
 from types import ModuleType
 from typing import Any
@@ -19,6 +19,7 @@ from amazingdata_service.core.errors import (
     SdkUpstreamError,
 )
 from amazingdata_service.core.logging import configured_logger
+from amazingdata_service.core.time import exchange_local_datetime
 from amazingdata_service.sdk.normalize import normalize_kline_frames
 from amazingdata_service.sdk.ports import (
     Endpoint,
@@ -28,7 +29,7 @@ from amazingdata_service.sdk.ports import (
     MarketEvent,
 )
 
-_SUBSCRIPTION_PERIOD_ATTRIBUTES = {
+_PERIOD_ATTRIBUTES = {
     "snapshot": "snapshot",
     "min1": "min1",
     "min3": "min3",
@@ -78,6 +79,8 @@ _SNAPSHOT_FIELD_NAMES = (
 )
 _KLINE_FIELD_NAMES = ("code", "kline_time", "open", "high", "low", "close", "volume", "amount")
 _MISSING = object()
+# AmazingData 1.1.9 accepts these keys and maps them internally to SSE/SZSE/NEEQ.
+_CALENDAR_MARKETS = {"SH": "SH", "SZ": "SZ", "BJ": "BJ"}
 
 
 def parse_endpoints(value: str) -> tuple[Endpoint, ...]:
@@ -159,6 +162,19 @@ class RealAmazingDataGateway:
 
         raise SdkAuthenticationError("AmazingData authentication failed")
 
+    def disconnect(self) -> None:
+        """Best-effort logout once, clearing local session state even on SDK failure."""
+
+        if not self._logged_in:
+            return
+        module = self._module
+        self._logged_in = False
+        self._endpoint_index = None
+        try:
+            module.logout(self._settings.username)
+        except Exception:  # noqa: BLE001 - SDK errors may contain private session details.
+            raise SdkUpstreamError("AmazingData logout failed") from None
+
     def status(self) -> GatewayStatus:
         """Return state without revealing endpoint or account values."""
 
@@ -188,9 +204,10 @@ class RealAmazingDataGateway:
 
         try:
             result = _call_with_supported_keywords(
-                self._base_data().get_calendar, {"market": market, "data_type": data_type}
+                self._base_data().get_calendar,
+                {"market": _CALENDAR_MARKETS[market], "data_type": data_type},
             )
-            return list(result)
+            return [_calendar_as_string(value) for value in result]
         except (SdkUnavailableError, SdkUpstreamError):
             raise
         except Exception:  # noqa: BLE001 - private SDK errors have no stable public hierarchy.
@@ -207,9 +224,9 @@ class RealAmazingDataGateway:
                 market_data.query_kline,
                 {
                     "code_list": list(query.codes),
-                    "begin_date": query.begin_date.strftime("%Y%m%d"),
-                    "end_date": query.end_date.strftime("%Y%m%d"),
-                    "period": query.period,
+                    "begin_date": int(query.begin_date.strftime("%Y%m%d")),
+                    "end_date": int(query.end_date.strftime("%Y%m%d")),
+                    "period": _sdk_period(self._require_module(), query.period),
                 },
             )
             if not isinstance(frames, Mapping):
@@ -232,7 +249,7 @@ class RealAmazingDataGateway:
             module = self._require_module()
             sub_data = module.SubscribeData()
             for period in periods:
-                sdk_period = _subscription_period(module, period)
+                sdk_period = _sdk_period(module, period)
                 decorator = sub_data.register(code_list=list(codes), period=sdk_period)
                 decorator(_subscription_callback(period, emit))
             sub_data.run()
@@ -315,14 +332,22 @@ def _as_records(value: Any) -> list[dict[str, Any]]:
     return [dict(record) for record in records]
 
 
-def _subscription_period(module: ModuleType, period: str) -> Any:
-    attribute = _SUBSCRIPTION_PERIOD_ATTRIBUTES.get(period)
+def _calendar_as_string(value: Any) -> str:
+    if isinstance(value, datetime):
+        return exchange_local_datetime(value).isoformat()
+    if isinstance(value, date):
+        return value.isoformat()
+    return date.fromisoformat(str(value)).strftime("%Y%m%d")
+
+
+def _sdk_period(module: ModuleType, period: str) -> Any:
+    attribute = _PERIOD_ATTRIBUTES.get(period)
     if attribute is None:
-        raise SdkUpstreamError("AmazingData subscription period is unsupported")
+        raise SdkUpstreamError("AmazingData period is unsupported")
     try:
         return getattr(module.constant.Period, attribute).value
     except AttributeError:
-        raise SdkUpstreamError("AmazingData SDK subscription period is unsupported") from None
+        raise SdkUpstreamError("AmazingData SDK period is unsupported") from None
 
 
 def _subscription_callback(
@@ -350,6 +375,7 @@ def _market_event_from_sdk(data: Any, period: str) -> MarketEvent:
     timestamp = _as_event_timestamp(values.get(timestamp_name))
     if not isinstance(code, str) or not code or timestamp is None:
         raise SdkUpstreamError("AmazingData subscription event is invalid")
+    values[timestamp_name] = timestamp
     return MarketEvent(
         type="snapshot" if period == "snapshot" else "kline",
         code=code,
@@ -388,16 +414,15 @@ def _json_safe_value(value: Any) -> Any:
 
 def _as_event_timestamp(value: Any) -> datetime | None:
     if isinstance(value, datetime):
-        return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
+        return exchange_local_datetime(value)
     if isinstance(value, str):
         try:
             parsed = datetime.fromisoformat(value)
         except ValueError:
             return None
-        return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
+        return exchange_local_datetime(parsed)
     return None
 
 
 def _timestamp_as_json(value: datetime) -> str:
-    timestamp = value if value.tzinfo is not None else value.replace(tzinfo=UTC)
-    return timestamp.astimezone(UTC).isoformat().replace("+00:00", "Z")
+    return exchange_local_datetime(value).isoformat()

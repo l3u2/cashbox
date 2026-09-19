@@ -69,6 +69,7 @@ enabled = true
 codes = ["600000.SH", "000001.SZ"]
 periods = ["snapshot", "min1"]
 client_queue_size = 3
+ingress_queue_size = 8
 """,
         encoding="utf-8",
     )
@@ -78,6 +79,7 @@ client_queue_size = 3
     assert config.codes == ("600000.SH", "000001.SZ")
     assert config.periods == ("snapshot", "min1")
     assert config.client_queue_size == 3
+    assert config.ingress_queue_size == 8
 
 
 @pytest.mark.parametrize(
@@ -88,6 +90,10 @@ client_queue_size = 3
         "enabled = true\ncodes = [\"600000.SH\"]\nperiods = [\"snapshot\", \"snapshot\"]\n",
         "enabled = true\ncodes = [\"600000.SH\"]\nperiods = [\"tick\"]\n",
         "enabled = true\ncodes = [\"600000.SH\"]\nperiods = [\"snapshot\"]\nclient_queue_size = 0\n",
+        "ingress_queue_size = 0\n",
+        "ingress_queue_size = -1\n",
+        "ingress_queue_size = true\n",
+        "ingress_queue_size = 1.5\n",
     ],
 )
 def test_load_realtime_config_rejects_invalid_subscription_settings(tmp_path, body: str) -> None:
@@ -121,6 +127,7 @@ client_queue_size = 4
     assert disabled.codes == ()
     assert disabled.periods == ()
     assert disabled.client_queue_size == 4
+    assert missing.ingress_queue_size > 0
 
 
 class BlockingSubscriptionGateway:
@@ -221,3 +228,53 @@ async def test_subscription_runner_drops_callbacks_after_stop() -> None:
     gateway.release.set()
 
     assert client.queue.empty()
+
+
+class HeldLoop:
+    """Hold loop wakeups while a real producer thread bursts events."""
+
+    def __init__(self):
+        self.callbacks = []
+
+    def call_soon_threadsafe(self, callback, *args):
+        self.callbacks.append((callback, args))
+
+    def dispatch(self):
+        callbacks, self.callbacks = self.callbacks, []
+        for callback, args in callbacks:
+            callback(*args)
+
+
+class BurstGateway:
+    def run_subscription(self, codes, periods, emit):
+        for value in range(10_000):
+            emit(event(codes[0], value, periods[0]))
+
+
+@pytest.mark.parametrize("stop_before_dispatch", [False, True])
+def test_burst_bounds_ingress_and_coalesces_wakeups(stop_before_dispatch) -> None:
+    loop = HeldLoop()
+    hub = RealtimeHub(max_client_queue=20)
+    client = hub.register({"600000.SH"}, {"snapshot"})
+    runner = SubscriptionRunner(BurstGateway(), ("600000.SH",), ("snapshot",), hub, loop,
+                                ingress_queue_size=8)
+    runner.start()
+    try:
+        runner._thread.join(timeout=1)
+        assert not runner._thread.is_alive()
+        assert len(loop.callbacks) == 1
+        assert runner.ingress_queue_depth == 8
+        assert runner.ingress_dropped == 9992
+        if stop_before_dispatch:
+            runner.stop()
+        loop.dispatch()
+        assert runner.ingress_queue_depth == 0
+        if stop_before_dispatch:
+            assert client.queue.empty()
+        else:
+            assert [client.queue.get_nowait().data["last"] for _ in range(8)] == list(
+                range(9992, 10_000)
+            )
+            assert client.dropped == 0
+    finally:
+        runner.stop()

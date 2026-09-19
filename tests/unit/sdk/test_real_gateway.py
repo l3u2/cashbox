@@ -110,7 +110,7 @@ def test_gateway_maps_documented_sdk_methods_to_domain_values(settings_factory) 
     gateway.connect()
 
     securities = gateway.get_securities("stock")
-    calendar = gateway.get_calendar("SZ", "trade")
+    calendar = gateway.get_calendar("SZ", "str")
     rows = gateway.query_klines(
         KlineQuery(
             codes=("000001.SZ",),
@@ -123,10 +123,11 @@ def test_gateway_maps_documented_sdk_methods_to_domain_values(settings_factory) 
     assert securities == [{"code": "000001.SZ", "security_type": "stock"}]
     assert module.code_info_calls == ["stock"]
     assert calendar == ["20260918"]
-    assert module.calendar_calls[0] == {"data_type": "trade", "market": "SZ", "date": ""}
+    assert module.calendar_calls[0] == {"data_type": "str", "market": "SZ", "date": ""}
     assert module.kline_calls[0]["code_list"] == ["000001.SZ"]
-    assert module.kline_calls[0]["begin_date"] == "20260901"
-    assert module.kline_calls[0]["end_date"] == "20260918"
+    assert module.kline_calls[0]["begin_date"] == 20260901
+    assert module.kline_calls[0]["end_date"] == 20260918
+    assert module.kline_calls[0]["period"] == 1001
     assert rows[0].code == "000001.SZ"
 
 
@@ -141,14 +142,14 @@ def test_query_klines_does_not_pass_speculative_code_aliases(settings_factory) -
         def query_kline(
             self,
             code_list: list[str],
-            begin_date: str,
-            end_date: str,
-            period: str,
+            begin_date: int,
+            end_date: int,
+            period: int,
             **kwargs: object,
         ) -> object:
             self.code_list = code_list
             self.extra_keywords = kwargs
-            return FakeAmazingDataModule().MarketData(None).query_kline(
+            return FakeAmazingDataModule().MarketData([20260918]).query_kline(
                 code_list, begin_date, end_date, period
             )
 
@@ -319,7 +320,7 @@ def test_run_subscription_maps_documented_shapes_and_skips_malformed_records(set
             "snapshot",
             {
                 "code": "600000.SH",
-                "trade_time": "2026-09-19T09:30:00Z",
+                "trade_time": "2026-09-19T17:30:00",
                 "pre_close": 6.5,
                 "open": 6.7,
                 "high": 7.2,
@@ -338,7 +339,7 @@ def test_run_subscription_maps_documented_shapes_and_skips_malformed_records(set
             "min1",
             {
                 "code": "600000.SH",
-                "kline_time": "2026-09-19T09:31:00Z",
+                "kline_time": "2026-09-19T17:31:00",
                 "open": 6.7,
                 "high": 7.2,
                 "low": 6.6,
@@ -361,3 +362,58 @@ def test_subscription_payload_normalizes_non_finite_numbers_recursively() -> Non
 
     assert payload == {"nan": None, "nested": [None, {"negative": None, "finite": 7.0}]}
     assert json.dumps(payload, allow_nan=False)
+
+
+@pytest.mark.parametrize("value, expected", [
+    (datetime(2026, 9, 19, 9, 30), datetime(2026, 9, 19, 9, 30)),  # noqa: DTZ001
+    (datetime(2026, 9, 18, 18, tzinfo=UTC), datetime(2026, 9, 19, 2)),  # noqa: DTZ001
+    ("2026-09-19T09:30:00", datetime(2026, 9, 19, 9, 30)),  # noqa: DTZ001
+    ("2026-09-18T18:00:00+00:00", datetime(2026, 9, 19, 2)),  # noqa: DTZ001
+])
+def test_subscription_timestamp_preserves_exchange_trading_date(value, expected) -> None:
+    from amazingdata_service.sdk.real import _market_event_from_sdk
+
+    event = _market_event_from_sdk({"code": "600000.SH", "trade_time": value}, "snapshot")
+    assert event.timestamp == expected
+    assert event.timestamp.tzinfo is None
+    assert event.data["trade_time"] == expected.isoformat()
+
+
+@pytest.mark.parametrize("logout_fails", [False, True])
+def test_disconnect_logs_out_once_and_clears_login_state(settings_factory, logout_fails) -> None:
+    from amazingdata_service.core.errors import SdkUnavailableError, SdkUpstreamError
+    from amazingdata_service.sdk.real import RealAmazingDataGateway
+
+    module = FakeAmazingDataModule()
+    calls = []
+
+    def logout(username):
+        calls.append(username)
+        if logout_fails:
+            raise RuntimeError("private failure")
+
+    module.logout = logout
+    gateway = RealAmazingDataGateway(settings_factory(), module_loader=lambda: module)
+    gateway.connect()
+    if logout_fails:
+        with pytest.raises(SdkUpstreamError, match="^AmazingData logout failed$"):
+            gateway.disconnect()
+    else:
+        gateway.disconnect()
+    gateway.disconnect()
+    assert calls == ["account-value"]
+    assert not gateway.status().logged_in
+    assert gateway.status().endpoint_index is None
+    with pytest.raises(SdkUnavailableError):
+        gateway.get_calendar("SH", "str")
+
+
+def test_disconnect_without_login_keeps_sdk_lazy(settings_factory) -> None:
+    from amazingdata_service.sdk.real import RealAmazingDataGateway
+
+    def loader():
+        pytest.fail("disconnect must not load SDK")
+
+    gateway = RealAmazingDataGateway(settings_factory(), module_loader=loader)
+    gateway.disconnect()
+    assert not gateway.status().logged_in

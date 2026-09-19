@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from datetime import date, datetime
+
+import pytest
 from fastapi.testclient import TestClient
 from pydantic import BaseModel
 
@@ -53,7 +56,7 @@ def test_query_klines_uses_stable_response_shape() -> None:
     assert response.json()["items"] == [
         {
             "code": "600000.SH",
-            "kline_time": "2026-09-18T15:00:00Z",
+            "kline_time": "2026-09-18T23:00:00",
             "open": 1.0,
             "high": 2.0,
             "low": 1.0,
@@ -205,6 +208,52 @@ def test_sdk_upstream_failure_returns_public_502_error() -> None:
     assert response.status_code == 502
     assert response.json()["error"]["code"] == "sdk_upstream_error"
     assert "secret" not in response.text
+
+
+@pytest.mark.parametrize("market", ["SH", "SZ", "BJ"])
+@pytest.mark.parametrize("data_type, expected", [
+    ("str", ["20260918"]), ("datetime", ["2026-09-18T00:00:00"]),
+])
+def test_real_adapter_calendar_types_through_rest(market, data_type, expected) -> None:
+    from amazingdata_service.sdk.real import RealAmazingDataGateway
+    from tests.fakes.amazingdata_module import FakeAmazingDataModule
+
+    module = FakeAmazingDataModule()
+    settings = Settings(_env_file=None, username="dummy", password="dummy",
+                        endpoints="dummy.invalid:1234")
+    gateway = RealAmazingDataGateway(settings, module_loader=lambda: module)
+    with TestClient(create_app(settings, gateway)) as client:
+        response = client.get("/api/v1/calendar", params={"market": market, "data_type": data_type})
+    assert response.status_code == 200
+    assert response.json() == {"items": expected}
+    assert module.calendar_calls[0]["market"] == market
+
+
+@pytest.mark.parametrize("values, expected", [
+    ([20260918, "2026-09-19"], ["20260918", "20260919"]),
+    ([date(2026, 9, 18), datetime(2026, 9, 19)], ["2026-09-18", "2026-09-19T00:00:00"]),  # noqa: DTZ001
+])
+def test_real_adapter_normalizes_calendar_variants_through_rest(values, expected) -> None:
+    from types import SimpleNamespace
+
+    from amazingdata_service.sdk.real import RealAmazingDataGateway
+    from tests.fakes.amazingdata_module import FakeAmazingDataModule
+
+    module = FakeAmazingDataModule()
+    module.BaseData = lambda: SimpleNamespace(get_calendar=lambda **kwargs: values)
+    settings = Settings(_env_file=None, username="dummy", password="dummy",
+                        endpoints="dummy.invalid:1234")
+    with TestClient(create_app(settings, RealAmazingDataGateway(settings, lambda: module))) as client:
+        response = client.get("/api/v1/calendar", params={"market": "SH", "data_type": "str"})
+    assert response.status_code == 200
+    assert response.json() == {"items": expected}
+
+
+def test_calendar_rejects_unsupported_hk_market() -> None:
+    with _client() as client:
+        response = client.get("/api/v1/calendar", params={"market": "HK", "data_type": "str"})
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "validation_error"
 
 
 def test_not_found_uses_stable_error_envelope_and_request_id() -> None:

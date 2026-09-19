@@ -5,9 +5,12 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping
 from datetime import datetime
+from decimal import Decimal, InvalidOperation
+from numbers import Integral
 
 import pandas as pd
 
+from amazingdata_service.core.time import exchange_local_datetime
 from amazingdata_service.sdk.ports import KlineRow
 
 
@@ -39,21 +42,22 @@ def normalize_kline_frames(frames: Mapping[str, pd.DataFrame], period: str) -> l
                 f"K-line frame for {code!r} requires a kline_time column or DatetimeIndex"
             )
 
-        parsed_times = pd.to_datetime(time_values, errors="coerce")
+        # Parse individually so mixed aware/naive rows retain their original meaning.
+        parsed_times = [pd.to_datetime(value, errors="coerce") for value in time_values]
         if bool(pd.isna(parsed_times).any()):
             raise DataShapeError(f"K-line frame for {code!r} contains an invalid kline_time")
 
         numeric_values: dict[str, pd.Series] = {}
         for column in _NUMERIC_COLUMNS:
+            if column == "volume":
+                continue
             converted = pd.to_numeric(copied[column], errors="coerce")
             if any(not _is_finite(value) for value in converted):
                 raise DataShapeError(f"K-line frame for {code!r} contains an invalid {column}")
             numeric_values[column] = converted
 
         for position, kline_time in enumerate(parsed_times):
-            volume = float(numeric_values["volume"].iloc[position])
-            if not volume.is_integer():
-                raise DataShapeError(f"K-line frame for {code!r} contains a non-integral volume")
+            volume = _volume_as_integer(copied["volume"].iloc[position])
             rows.append(
                 KlineRow(
                     code=code,
@@ -80,6 +84,16 @@ def _is_finite(value: object) -> bool:
 
 def _to_datetime(value: object) -> datetime:
     timestamp = value if isinstance(value, pd.Timestamp) else pd.Timestamp(value)
-    if timestamp.tzinfo is not None:
-        timestamp = timestamp.tz_convert("UTC")
-    return timestamp.tz_localize(None).to_pydatetime()
+    return exchange_local_datetime(timestamp.to_pydatetime())
+
+
+def _volume_as_integer(value: object) -> int:
+    if isinstance(value, Integral):
+        return int(value)
+    try:
+        number = Decimal(str(value))
+        if number.is_finite() and number == number.to_integral_value():
+            return int(number)
+    except InvalidOperation:
+        pass
+    raise DataShapeError("K-line frame contains an invalid or non-integral volume")
