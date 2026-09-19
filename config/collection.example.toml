@@ -1,12 +1,15 @@
 [schedule]
+# Collection scheduling is not enabled by this gateway.
 enabled = false
 
 [collection]
+# Keep empty until a separate collection process owns explicit subscriptions.
 codes = []
 periods = []
 batch_size = 100
 
 [realtime]
+# Set enabled to true only with explicit codes and supported periods.
 enabled = false
 codes = []
 periods = []

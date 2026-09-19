@@ -29,6 +29,10 @@ where = ["src"]
 addopts = "-m 'not live'"
 markers = ["live: requires explicit real AmazingData credentials and network access"]
 testpaths = ["tests"]
+filterwarnings = [
+  'ignore:Using `httpx` with `starlette\.testclient` is deprecated; install `httpx2` instead\.:starlette.exceptions.StarletteDeprecationWarning:fastapi\.testclient',
+  'ignore:The anyio\.abc\.BlockingPortal alias is deprecated, use anyio\.from_thread\.BlockingPortal instead\.:DeprecationWarning:starlette\.testclient',
+]
 
 [tool.ruff]
 line-length = 100
