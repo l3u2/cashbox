@@ -3,7 +3,7 @@
 面向本机应用的 AmazingData REST 和实时 WebSocket 网关。服务固定监听
 `127.0.0.1`，单进程运行，不对局域网或公网暴露。
 
-## 准备环境
+## 联网安装
 
 需要 Python 3.11，以及来自授权渠道的 `tgw` 和 AmazingData CPython 3.11
 wheels。AmazingData 依赖 `tgw`，必须先安装 `tgw`。
@@ -18,12 +18,20 @@ Copy-Item .env.example .env
 Copy-Item config\collection.example.toml config\collection.toml
 ```
 
-完全离线安装时，`<offline-wheelhouse-path>` 必须同时包含 `tgw`、AmazingData
-和其余公共依赖的 wheel。保持相同顺序，并禁止访问包索引：
+## 完全离线安装
+
+`<offline-wheelhouse-path>` 必须包含 `setuptools`、`wheel`、项目和 `.[dev]`
+的全部依赖、`tgw`、AmazingData，以及两个私有包的全部公共依赖 wheel。以下流程
+不访问包索引，也不升级 pip；AmazingData 必须在 `tgw` 之后安装：
 
 ```powershell
+py -3.11 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install --no-index --find-links "<offline-wheelhouse-path>" setuptools wheel
+.\.venv\Scripts\python.exe -m pip install --no-index --find-links "<offline-wheelhouse-path>" --no-build-isolation -e ".[dev]"
 .\.venv\Scripts\python.exe -m pip install --no-index --find-links "<offline-wheelhouse-path>" "<tgw-wheel-path>"
 .\.venv\Scripts\python.exe -m pip install --no-index --find-links "<offline-wheelhouse-path>" "<AmazingData-cp311-wheel-path>"
+Copy-Item .env.example .env
+Copy-Item config\collection.example.toml config\collection.toml
 ```
 
 编辑 `.env`，填写自己的 `AMAZINGDATA_USERNAME`、`AMAZINGDATA_PASSWORD` 和
