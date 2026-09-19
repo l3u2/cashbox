@@ -1,15 +1,19 @@
 [schedule]
+# Keep disabled until every key below has an operator-supplied value. The parser rejects
+# unknown tables/keys; when enabled it requires every schedule key and at least one code.
 enabled = false
 hour = 18
 minute = 0
 timezone = "Asia/Shanghai"
+# Example only: replace with authorized canonical codes before setting enabled = true.
 codes = []
 period = "day"
 lookback_days = 1
 batch_size = 50
 
 [realtime]
-# Set enabled to true only with explicit codes and supported periods.
+# Keep disabled until explicit authorized codes and supported periods are supplied. The parser
+# rejects unknown keys, duplicate values, unsupported periods, and non-positive queue sizes.
 enabled = false
 codes = []
 periods = []

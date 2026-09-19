@@ -48,6 +48,83 @@ Copy-Item config\collection.example.toml config\collection.toml
 `http://127.0.0.1:8000/health/live` 检查进程存活，通过
 `http://127.0.0.1:8000/health/ready` 检查 SDK 登录状态。
 
+服务只绑定回环地址 `127.0.0.1`，仅供本机进程使用。不要将其部署到公网或局域网，
+不要使用反向代理、端口转发或防火墙规则将其暴露给其他主机。
+
+## 运行配置
+
+`.env.example` 中的每一项都是命名占位符；复制后必须替换为本站实际值。运行时环境
+变量为 `AMAZINGDATA_HTTP_HOST`、`AMAZINGDATA_HTTP_PORT`、
+`AMAZINGDATA_HTTP_WORKERS`、`AMAZINGDATA_USERNAME`、`AMAZINGDATA_PASSWORD`、
+`AMAZINGDATA_ENDPOINTS`、`AMAZINGDATA_SDK_TIMEOUT_SECONDS`、
+`AMAZINGDATA_MAX_QUERY_CODES`、`AMAZINGDATA_MAX_QUERY_DAYS`、
+`AMAZINGDATA_COLLECTION_CONFIG_PATH`、`AMAZINGDATA_DATA_ROOT`、
+`AMAZINGDATA_MAX_STORED_QUERY_ROWS` 和
+`AMAZINGDATA_COLLECTION_WORKER_STOP_TIMEOUT_SECONDS`。不要把 `.env`、私有 wheel、
+账户信息或 SDK 缓存提交到版本库。
+
+`config/collection.toml` 是严格 TOML 配置：只允许 `[schedule]` 与 `[realtime]` 表及
+示例文件列出的键，未知表或键会使启动失败。示例默认两个模式均为 `enabled = false`。
+启用定时采集前，必须显式填写 `enabled`、`hour`、`minute`、`timezone`、`codes`、
+`period`、`lookback_days` 和 `batch_size`；时区只能是 `Asia/Shanghai`，代码必须非空且
+不重复，周期和整数范围必须受支持。实时订阅也必须显式给出代码、周期和正的两项
+队列容量后才可启用。
+
+## 本地持久化采集
+
+`AMAZINGDATA_DATA_ROOT` 默认为 `data`。在这个根目录内，SDK 自己的可恢复缓存使用
+`data/sdk_cache`；历史 K 线按周期和交易日写入
+`data/parquet/klines`；作业、作业状态和本地目录使用 `data/catalog.duckdb`。请为整个
+数据根预留空间。手册中约 500 GB 的 SDK 缓存容量是容量规划建议，不是服务运行时会
+自动保留或保证的额度；应根据授权数据范围、保留期和可用磁盘制定更高或更低的计划。
+
+手工采集会先持久化一个作业，再由单个后台 worker 串行经 SDK 执行器拉取并原子 upsert
+Parquet，随后从 DuckDB 查询本地 Parquet 返回结果。作业状态如下：
+
+- `pending`：已持久化，尚未被 worker 认领。
+- `running`：worker 已认领且正在按批处理。
+- `succeeded`：所有批次写入成功。
+- `failed`：SDK 或写入失败，错误仅以安全的类别摘要保存。
+- `interrupted`：进程崩溃或退出时遗留为 `running` 的作业会在下次启动时标记为中断；
+  它不会自动重放，需由操作者重新提交。
+
+重复提交相同日期、代码和周期是幂等的：Parquet 按 `code/kline_time/period` 合并，不会
+重复增加已有行。上游更正同一键的数据会覆盖该键的旧值；作业的 `stored_rows` 只计算
+新插入行，不能把它当作更正次数。
+
+### 手工采集与查询
+
+Swagger 中可直接调用 `POST /api/v1/collections/klines`、
+`GET /api/v1/collections/{job_id}` 和 `GET /api/v1/klines`。PowerShell 也可按以下
+流程操作（`curl.exe` 保留 Windows 自带 curl 的语义）：
+
+```powershell
+$body = @{ codes = @("600000.SH"); begin_date = "2026-09-18"; end_date = "2026-09-18"; period = "day"; batch_size = 50 } | ConvertTo-Json -Compress
+$created = curl.exe -sS -X POST "http://127.0.0.1:8000/api/v1/collections/klines" -H "Content-Type: application/json" --data $body | ConvertFrom-Json
+$created
+curl.exe -sS "http://127.0.0.1:8000/api/v1/collections/$($created.job_id)"
+curl.exe -sS "http://127.0.0.1:8000/api/v1/klines?codes=600000.SH&begin_date=2026-09-18&end_date=2026-09-18&period=day"
+```
+
+`GET /api/v1/klines` 只读取本地存储，受 `AMAZINGDATA_MAX_STORED_QUERY_ROWS` 限制；
+请以时间窗口和代码列表分页，而不是提高上限来读取整个历史库。
+
+### 备份、就绪和恢复
+
+备份或恢复必须保持 DuckDB 作业目录和 Parquet 分区一致：先停止服务，再一起复制或恢复
+`data/catalog.duckdb` 与 `data/parquet/klines`；也可使用能保证两者同一时点的一致性快照。
+不要在服务写入期间分别复制这两个位置。SDK 缓存按厂商规则可重建，但不应用它替代本地
+K 线和作业目录的备份。
+
+`/health/live` 只表示进程存活；`/health/ready` 还要求 SDK 登录、DuckDB 和 Parquet
+可用，并且 SDK 执行器未降级。存储初始化、读写失败会令就绪检查返回 `503`，采集和
+已存储 K 线接口也会返回安全的 `503` 错误；liveness 仍为 `200`，方便监督进程。
+
+SDK 调用超时或取消后，原生调用可能仍在运行，服务会进入 degraded 状态并拒绝新的 SDK
+工作。处理步骤是记录故障、停止本地服务进程、确认没有遗留服务进程后重新启动，再检查
+`/health/ready`。不要把重启当作继续等待原生调用结束的替代方案；Python 不能可靠终止
+已阻塞的原生线程。
+
 ## 数据时间与实时队列
 
 K 线、实时事件和 REST/WebSocket JSON 的时间统一为 **Asia/Shanghai 交易所本地
