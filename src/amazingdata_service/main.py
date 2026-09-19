@@ -3,9 +3,10 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 from uuid import uuid4
 
-from fastapi import FastAPI, Request
-from fastapi.exceptions import RequestValidationError
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError, ResponseValidationError
 from fastapi.responses import JSONResponse
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from amazingdata_service.api.health import router as health_router
 from amazingdata_service.api.market import router as market_router
@@ -27,6 +28,7 @@ def _error_response(request: Request, status_code: int, code: str, message: str)
     return JSONResponse(
         status_code=status_code,
         content={"error": {"code": code, "message": message, "request_id": request_id}},
+        headers={"X-Request-ID": request_id},
     )
 
 
@@ -85,6 +87,24 @@ def create_app(
         request: Request, _: SdkAuthenticationError | SdkUnavailableError
     ) -> JSONResponse:
         return _error_response(request, 503, "sdk_unavailable", "The market data service is unavailable.")
+
+    @app.exception_handler(HTTPException)
+    @app.exception_handler(StarletteHTTPException)
+    async def http_error(
+        request: Request, error: HTTPException | StarletteHTTPException
+    ) -> JSONResponse:
+        message = "Not found." if error.status_code == 404 else "Request failed."
+        return _error_response(request, error.status_code, "http_error", message)
+
+    @app.exception_handler(ResponseValidationError)
+    async def response_validation_error(
+        request: Request, _: ResponseValidationError
+    ) -> JSONResponse:
+        return _error_response(request, 500, "internal_error", "An internal server error occurred.")
+
+    @app.exception_handler(Exception)
+    async def internal_error(request: Request, _: Exception) -> JSONResponse:
+        return _error_response(request, 500, "internal_error", "An internal server error occurred.")
 
     app.include_router(health_router)
     app.include_router(market_router)

@@ -6,7 +6,7 @@ from datetime import date, datetime
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Query
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from amazingdata_service.api.dependencies import get_market_service
 from amazingdata_service.application.market import (
@@ -26,6 +26,8 @@ _CODE_PATTERN = r"^[0-9A-Z]{5,8}\.(SH|SZ|BJ|HK|CFFEX)$"
 class KlineRequest(BaseModel):
     """Public request form for a bounded historical K-line query."""
 
+    model_config = ConfigDict(extra="forbid")
+
     codes: list[Annotated[str, Field(pattern=_CODE_PATTERN)]] = Field(min_length=1)
     begin_date: date
     end_date: date
@@ -33,14 +35,12 @@ class KlineRequest(BaseModel):
 
     @model_validator(mode="after")
     def validate_supported_values(self) -> KlineRequest:
-        """Reject unsupported period values and ranges above the default API maximum."""
+        """Reject unsupported period values and inverted date ranges."""
 
         if self.period not in KLINE_PERIODS:
             raise ValueError("period is unsupported")
         if self.end_date < self.begin_date:
             raise ValueError("end_date must not precede begin_date")
-        if (self.end_date - self.begin_date).days + 1 > 366:
-            raise ValueError("date range must not exceed 366 days")
         return self
 
     def to_query(self) -> KlineQuery:

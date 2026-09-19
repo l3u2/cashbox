@@ -50,3 +50,25 @@ def test_readiness_returns_503_when_gateway_is_not_logged_in() -> None:
         "endpoint_index",
         "degraded",
     }
+
+
+def test_readiness_returns_503_when_executor_is_degraded() -> None:
+    app = create_app(Settings(_env_file=None), FakeGateway())
+    app.state.sdk_executor._degraded = True
+
+    with TestClient(app) as client:
+        response = client.get("/health/ready")
+
+    assert response.status_code == 503
+    assert response.json()["sdk_logged_in"] is True
+    assert response.json()["degraded"] is True
+
+
+def test_liveness_starts_without_credentials_while_readiness_is_not_ready() -> None:
+    with TestClient(create_app(Settings(_env_file=None))) as client:
+        liveness = client.get("/health/live")
+        readiness = client.get("/health/ready")
+
+    assert liveness.status_code == 200
+    assert liveness.json() == {"status": "ok"}
+    assert readiness.status_code == 503
