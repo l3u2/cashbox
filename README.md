@@ -5,15 +5,25 @@
 
 ## 准备环境
 
-需要 Python 3.11，以及来自授权渠道的 AmazingData CPython 3.11 wheel。
+需要 Python 3.11，以及来自授权渠道的 `tgw` 和 AmazingData CPython 3.11
+wheels。AmazingData 依赖 `tgw`，必须先安装 `tgw`。
 
 ```powershell
 py -3.11 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install --upgrade pip
 .\.venv\Scripts\python.exe -m pip install -e ".[dev]"
+.\.venv\Scripts\python.exe -m pip install "<tgw-wheel-path>"
 .\.venv\Scripts\python.exe -m pip install "<AmazingData-cp311-wheel-path>"
 Copy-Item .env.example .env
 Copy-Item config\collection.example.toml config\collection.toml
+```
+
+完全离线安装时，`<offline-wheelhouse-path>` 必须同时包含 `tgw`、AmazingData
+和其余公共依赖的 wheel。保持相同顺序，并禁止访问包索引：
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install --no-index --find-links "<offline-wheelhouse-path>" "<tgw-wheel-path>"
+.\.venv\Scripts\python.exe -m pip install --no-index --find-links "<offline-wheelhouse-path>" "<AmazingData-cp311-wheel-path>"
 ```
 
 编辑 `.env`，填写自己的 `AMAZINGDATA_USERNAME`、`AMAZINGDATA_PASSWORD` 和
