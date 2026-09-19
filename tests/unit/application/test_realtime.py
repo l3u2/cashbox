@@ -130,12 +130,25 @@ class BlockingSubscriptionGateway:
         self.calls = 0
         self.started = threading.Event()
         self.release = threading.Event()
+        self.emit = None
 
     def run_subscription(self, codes, periods, emit) -> None:
         self.calls += 1
+        self.emit = emit
         emit(event(codes[0], 7, periods[0]))
         self.started.set()
         self.release.wait()
+
+
+class FailingSubscriptionGateway:
+    """Model a terminal SDK run-loop failure without an external dependency."""
+
+    def __init__(self) -> None:
+        self.started = threading.Event()
+
+    def run_subscription(self, codes, periods, emit) -> None:
+        self.started.set()
+        raise RuntimeError("private SDK failure")
 
 
 @pytest.mark.asyncio
@@ -161,3 +174,50 @@ async def test_subscription_runner_starts_once_and_bridges_to_the_event_loop() -
 
     assert gateway.calls == 1
     assert received.data == {"last": 7}
+
+
+@pytest.mark.asyncio
+async def test_subscription_runner_records_a_safe_terminal_failure() -> None:
+    """A failed SDK loop must be observable without exposing its exception text."""
+
+    gateway = FailingSubscriptionGateway()
+    runner = SubscriptionRunner(
+        gateway=gateway,
+        codes=("600000.SH",),
+        periods=("snapshot",),
+        hub=RealtimeHub(max_client_queue=1),
+        loop=asyncio.get_running_loop(),
+    )
+    runner.start()
+    await asyncio.wait_for(asyncio.to_thread(gateway.started.wait), timeout=1)
+    await asyncio.sleep(0)
+
+    assert runner.failed is True
+    assert runner.failure == "The market data subscription is unavailable."
+
+
+@pytest.mark.asyncio
+async def test_subscription_runner_drops_callbacks_after_stop() -> None:
+    """A callback arriving after shutdown must not target a closed application loop."""
+
+    hub = RealtimeHub(max_client_queue=1)
+    client = hub.register(codes={"600000.SH"}, periods={"snapshot"})
+    gateway = BlockingSubscriptionGateway()
+    runner = SubscriptionRunner(
+        gateway=gateway,
+        codes=("600000.SH",),
+        periods=("snapshot",),
+        hub=hub,
+        loop=asyncio.get_running_loop(),
+    )
+    runner.start()
+    await asyncio.wait_for(asyncio.to_thread(gateway.started.wait), timeout=1)
+    await asyncio.wait_for(client.queue.get(), timeout=1)
+
+    runner.stop()
+    assert gateway.emit is not None
+    gateway.emit(event("600000.SH", 8))
+    await asyncio.sleep(0)
+    gateway.release.set()
+
+    assert client.queue.empty()

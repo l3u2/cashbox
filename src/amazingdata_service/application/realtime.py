@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import threading
 from dataclasses import dataclass
 
@@ -28,12 +29,26 @@ class RealtimeHub:
             raise ValueError("max_client_queue must be positive")
         self._max_client_queue = max_client_queue
         self._clients: set[RealtimeClient] = set()
+        self._failure: str | None = None
+        self._failure_event = asyncio.Event()
 
     @property
     def client_count(self) -> int:
         """Return the number of currently registered websocket consumers."""
 
         return len(self._clients)
+
+    @property
+    def failure(self) -> str | None:
+        """Return the safe terminal subscription failure, when one has occurred."""
+
+        return self._failure
+
+    @property
+    def failure_event(self) -> asyncio.Event:
+        """Signal clients waiting for an event that the subscription has ended."""
+
+        return self._failure_event
 
     def register(self, codes: set[str], periods: set[str]) -> RealtimeClient:
         """Add a client whose queue is only mutated on this asyncio event loop."""
@@ -62,6 +77,12 @@ class RealtimeHub:
                 client.dropped += 1
             client.queue.put_nowait(event)
 
+    def fail(self, message: str) -> None:
+        """Wake clients with a safe terminal failure instead of leaving queues idle."""
+
+        self._failure = message
+        self._failure_event.set()
+
 
 class SubscriptionRunner:
     """Own the one daemon thread required for the SDK's blocking subscription run loop."""
@@ -81,6 +102,23 @@ class SubscriptionRunner:
         self._loop = loop
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
+        self._active = threading.Event()
+        self._failed = False
+        self._failure: str | None = None
+
+    @property
+    def failed(self) -> bool:
+        """Whether the blocking SDK run loop ended with a terminal failure."""
+
+        with self._lock:
+            return self._failed
+
+    @property
+    def failure(self) -> str | None:
+        """Return the public-safe terminal failure text, without SDK details."""
+
+        with self._lock:
+            return self._failure
 
     def start(self) -> None:
         """Start exactly one daemon thread and return without waiting for the SDK loop."""
@@ -88,6 +126,7 @@ class SubscriptionRunner:
         with self._lock:
             if self._thread is not None:
                 return
+            self._active.set()
             self._thread = threading.Thread(
                 target=self._run,
                 name="amazingdata-subscription",
@@ -95,11 +134,35 @@ class SubscriptionRunner:
             )
             self._thread.start()
 
+    def stop(self) -> None:
+        """Deactivate callback delivery without waiting for the non-stoppable SDK loop."""
+
+        with self._lock:
+            self._active.clear()
+
     def _run(self) -> None:
-        self._gateway.run_subscription(self._codes, self._periods, self._emit_from_sdk_thread)
+        try:
+            self._gateway.run_subscription(self._codes, self._periods, self._emit_from_sdk_thread)
+        except Exception:  # noqa: BLE001 - private SDK errors have no stable public hierarchy.
+            with self._lock:
+                if not self._active.is_set():
+                    return
+                self._failed = True
+                self._failure = "The market data subscription is unavailable."
+            logging.getLogger(__name__).warning("AmazingData subscription runner failed")
+            try:
+                self._loop.call_soon_threadsafe(self._hub.fail, self._failure)
+            except RuntimeError:
+                return
 
     def _emit_from_sdk_thread(self, event: MarketEvent) -> None:
-        self._loop.call_soon_threadsafe(self._hub.publish, event)
+        with self._lock:
+            if not self._active.is_set():
+                return
+            try:
+                self._loop.call_soon_threadsafe(self._hub.publish, event)
+            except RuntimeError:
+                return
 
 
 __all__ = ["RealtimeConfig", "RealtimeHub", "SubscriptionRunner", "load_realtime_config"]

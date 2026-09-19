@@ -67,8 +67,13 @@ def create_app(
             )
             runner.start()
             app.state.realtime_runner = runner
-        yield
-        executor.shutdown(wait=not executor.degraded)
+        try:
+            yield
+        finally:
+            runner = app.state.realtime_runner
+            if runner is not None:
+                runner.stop()
+            executor.shutdown(wait=not executor.degraded)
 
     app = FastAPI(lifespan=lifespan)
     app.state.settings = configured_settings

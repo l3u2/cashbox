@@ -5,8 +5,8 @@ from __future__ import annotations
 import importlib
 import inspect
 import logging
+import math
 from collections.abc import Callable, Mapping
-from dataclasses import fields, is_dataclass
 from datetime import UTC, date, datetime
 from enum import Enum
 from types import ModuleType
@@ -44,6 +44,40 @@ _SUBSCRIPTION_PERIOD_ATTRIBUTES = {
     "season": "season",
     "year": "year",
 }
+_SNAPSHOT_FIELD_NAMES = (
+    "code",
+    "trade_time",
+    "pre_close",
+    "open",
+    "high",
+    "low",
+    "close",
+    "last",
+    "volume",
+    "amount",
+    "bid_price1",
+    "bid_price2",
+    "bid_price3",
+    "bid_price4",
+    "bid_price5",
+    "ask_price1",
+    "ask_price2",
+    "ask_price3",
+    "ask_price4",
+    "ask_price5",
+    "bid_volume1",
+    "bid_volume2",
+    "bid_volume3",
+    "bid_volume4",
+    "bid_volume5",
+    "ask_volume1",
+    "ask_volume2",
+    "ask_volume3",
+    "ask_volume4",
+    "ask_volume5",
+)
+_KLINE_FIELD_NAMES = ("code", "kline_time", "open", "high", "low", "close", "volume", "amount")
+_MISSING = object()
 
 
 def parse_endpoints(value: str) -> tuple[Endpoint, ...]:
@@ -295,62 +329,50 @@ def _subscription_callback(
     configured_period: str, emit: Callable[[MarketEvent], None]
 ) -> Callable[[Any, Any], None]:
     def callback(data: Any, _: Any) -> None:
-        emit(_market_event_from_sdk(data, configured_period))
+        try:
+            event = _market_event_from_sdk(data, configured_period)
+        except (SdkUpstreamError, TypeError, ValueError):
+            logging.getLogger(__name__).warning("Skipping malformed AmazingData subscription event")
+            return
+        emit(event)
 
     return callback
 
 
 def _market_event_from_sdk(data: Any, period: str) -> MarketEvent:
-    payload = _json_safe_public_data(data)
-    code = _first_string(payload, ("code", "market_code", "MARKET_CODE", "symbol"))
-    timestamp = _first_timestamp(
-        payload,
-        ("timestamp", "datetime", "time", "data_time", "update_time", "TRADE_TIME"),
+    field_names, timestamp_name = (
+        (_SNAPSHOT_FIELD_NAMES, "trade_time")
+        if period == "snapshot"
+        else (_KLINE_FIELD_NAMES, "kline_time")
     )
-    if code is None or timestamp is None:
+    values = _documented_event_values(data, field_names)
+    code = values.get("code")
+    timestamp = _as_event_timestamp(values.get(timestamp_name))
+    if not isinstance(code, str) or not code or timestamp is None:
         raise SdkUpstreamError("AmazingData subscription event is invalid")
     return MarketEvent(
         type="snapshot" if period == "snapshot" else "kline",
         code=code,
         period=period,
         timestamp=timestamp,
-        data=payload,
+        data={name: _json_safe_value(value) for name, value in values.items()},
     )
 
 
-def _json_safe_public_data(data: Any) -> dict[str, Any]:
-    values = _public_sdk_values(data)
-    return {name: _json_safe_value(value) for name, value in values.items()}
-
-
-def _public_sdk_values(data: Any) -> Mapping[str, Any]:
-    if isinstance(data, Mapping):
-        return {str(name): value for name, value in data.items() if not str(name).startswith("_")}
-    if is_dataclass(data):
-        return {
-            field.name: getattr(data, field.name)
-            for field in fields(data)
-            if not field.name.startswith("_")
-        }
-    try:
-        values = vars(data)
-    except TypeError:
-        slots = getattr(data, "__slots__", ())
-        if isinstance(slots, str):
-            slots = (slots,)
-        if not isinstance(slots, tuple):
-            raise SdkUpstreamError("AmazingData subscription event is invalid") from None
-        return {
-            name: getattr(data, name)
-            for name in slots
-            if isinstance(name, str) and not name.startswith("_") and hasattr(data, name)
-        }
-    return {name: value for name, value in values.items() if not name.startswith("_")}
+def _documented_event_values(data: Any, field_names: tuple[str, ...]) -> dict[str, Any]:
+    values: dict[str, Any] = {}
+    for name in field_names:
+        value = data.get(name, _MISSING) if isinstance(data, Mapping) else getattr(data, name, _MISSING)
+        if value is not _MISSING:
+            values[name] = value
+    return values
 
 
 def _json_safe_value(value: Any) -> Any:
-    if value is None or isinstance(value, (bool, int, float, str)):
+    if value is None or isinstance(value, (bool, int, str)):
         return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
     if isinstance(value, datetime):
         return _timestamp_as_json(value)
     if isinstance(value, date):
@@ -364,24 +386,15 @@ def _json_safe_value(value: Any) -> Any:
     raise SdkUpstreamError("AmazingData subscription event contains unsupported data")
 
 
-def _first_string(values: Mapping[str, Any], names: tuple[str, ...]) -> str | None:
-    for name in names:
-        value = values.get(name)
-        if isinstance(value, str) and value:
-            return value
-    return None
-
-
-def _first_timestamp(values: Mapping[str, Any], names: tuple[str, ...]) -> datetime | None:
-    for name in names:
-        value = values.get(name)
-        if isinstance(value, datetime):
-            return value
-        if isinstance(value, str):
-            try:
-                return datetime.fromisoformat(value)
-            except ValueError:
-                continue
+def _as_event_timestamp(value: Any) -> datetime | None:
+    if isinstance(value, datetime):
+        return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
+    if isinstance(value, str):
+        try:
+            parsed = datetime.fromisoformat(value)
+        except ValueError:
+            return None
+        return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
     return None
 
 

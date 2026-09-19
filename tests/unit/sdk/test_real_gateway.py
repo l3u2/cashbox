@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
+from math import inf, nan
 from types import SimpleNamespace
 
 import pytest
@@ -186,19 +188,45 @@ def test_parse_endpoints_preserves_configured_order() -> None:
 
 
 @dataclass
-class PublicSubscriptionTick:
-    """Mirror public SDK event fields while proving private data is never exposed."""
+class SnapshotTick:
+    """Mirror the documented Phase 1 public Snapshot fields."""
 
     code: str
-    timestamp: datetime
-    last: int
+    trade_time: datetime
+    pre_close: float
+    open: float
+    high: float
+    low: float
+    close: float
+    last: float
+    volume: int
+    amount: float
+    bid_price1: float
+    ask_price1: float
+    unexpected_public_value: str = "must not be exposed"
     _private_value: str = "must not be exposed"
+
+
+@dataclass
+class KlineTick:
+    """Mirror the documented Phase 1 Kline shape exactly."""
+
+    code: str
+    kline_time: datetime
+    open: float
+    high: float
+    low: float
+    close: float
+    volume: int
+    amount: float
+    unexpected_public_value: str = "must not be exposed"
 
 
 class FakeSubscribeData:
     """Capture decorator registrations and synchronously invoke their callbacks."""
 
-    def __init__(self) -> None:
+    def __init__(self, events_by_period: dict[str, list[object]]) -> None:
+        self._events_by_period = events_by_period
         self.registrations: list[tuple[list[str], str, object]] = []
         self.run_calls = 0
 
@@ -212,18 +240,12 @@ class FakeSubscribeData:
     def run(self) -> None:
         self.run_calls += 1
         for _, period, callback in self.registrations:
-            callback(
-                PublicSubscriptionTick(
-                    code="600000.SH",
-                    timestamp=datetime(2026, 9, 19, 9, 30, tzinfo=UTC),
-                    last=7,
-                ),
-                period,
-            )
+            for event in self._events_by_period[period]:
+                callback(event, period)
 
 
-def test_run_subscription_registers_each_period_once_and_maps_public_sdk_data(settings_factory) -> None:
-    """The real adapter must translate periods, invoke one run loop, and emit safe events."""
+def test_run_subscription_maps_documented_shapes_and_skips_malformed_records(settings_factory) -> None:
+    """Bad SDK records must not prevent later Snapshot and Kline records from streaming."""
 
     from amazingdata_service.sdk.real import RealAmazingDataGateway
 
@@ -237,7 +259,39 @@ def test_run_subscription_registers_each_period_once_and_maps_public_sdk_data(se
 
         def __init__(self) -> None:
             super().__init__()
-            self.subscription = FakeSubscribeData()
+            self.subscription = FakeSubscribeData(
+                {
+                    "sdk-snapshot": [
+                        object(),
+                        SnapshotTick(
+                            code="600000.SH",
+                            trade_time=datetime(2026, 9, 19, 9, 30, tzinfo=UTC),
+                            pre_close=6.5,
+                            open=6.7,
+                            high=7.2,
+                            low=6.6,
+                            close=7.0,
+                            last=7.0,
+                            volume=123,
+                            amount=456.0,
+                            bid_price1=6.9,
+                            ask_price1=7.1,
+                        ),
+                    ],
+                    "sdk-min1": [
+                        KlineTick(
+                            code="600000.SH",
+                            kline_time=datetime(2026, 9, 19, 9, 31, tzinfo=UTC),
+                            open=6.7,
+                            high=7.2,
+                            low=6.6,
+                            close=7.0,
+                            volume=123,
+                            amount=456.0,
+                        )
+                    ],
+                }
+            )
 
         def SubscribeData(self) -> FakeSubscribeData:
             return self.subscription
@@ -259,6 +313,51 @@ def test_run_subscription_registers_each_period_once_and_maps_public_sdk_data(se
     ]
     assert module.subscription.run_calls == 1
     assert [(event.type, event.code, event.period, event.data) for event in events] == [
-        ("snapshot", "600000.SH", "snapshot", {"code": "600000.SH", "timestamp": "2026-09-19T09:30:00Z", "last": 7}),
-        ("kline", "600000.SH", "min1", {"code": "600000.SH", "timestamp": "2026-09-19T09:30:00Z", "last": 7}),
+        (
+            "snapshot",
+            "600000.SH",
+            "snapshot",
+            {
+                "code": "600000.SH",
+                "trade_time": "2026-09-19T09:30:00Z",
+                "pre_close": 6.5,
+                "open": 6.7,
+                "high": 7.2,
+                "low": 6.6,
+                "close": 7.0,
+                "last": 7.0,
+                "volume": 123,
+                "amount": 456.0,
+                "bid_price1": 6.9,
+                "ask_price1": 7.1,
+            },
+        ),
+        (
+            "kline",
+            "600000.SH",
+            "min1",
+            {
+                "code": "600000.SH",
+                "kline_time": "2026-09-19T09:31:00Z",
+                "open": 6.7,
+                "high": 7.2,
+                "low": 6.6,
+                "close": 7.0,
+                "volume": 123,
+                "amount": 456.0,
+            },
+        ),
     ]
+
+
+def test_subscription_payload_normalizes_non_finite_numbers_recursively() -> None:
+    """Subscription payloads must satisfy strict JSON even in nested SDK values."""
+
+    from amazingdata_service.sdk.real import _json_safe_value
+
+    payload = _json_safe_value(
+        {"nan": nan, "nested": [inf, {"negative": -inf, "finite": 7.0}]}
+    )
+
+    assert payload == {"nan": None, "nested": [None, {"negative": None, "finite": 7.0}]}
+    assert json.dumps(payload, allow_nan=False)
