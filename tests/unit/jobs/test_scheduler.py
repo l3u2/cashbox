@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 
 import pytest
@@ -20,6 +20,21 @@ class RecordingCollectionService:
     def create_kline_job(self, request):
         self.requests.append(request)
         return object()
+
+
+class AsyncCalendarService:
+    """Expose deterministic official calendar values through the production async boundary."""
+
+    def __init__(self, values: list[str] | None = None, error: Exception | None = None) -> None:
+        self.values = values or []
+        self.error = error
+        self.calls: list[tuple[str, str]] = []
+
+    async def calendar(self, market: str, data_type: str) -> list[str]:
+        self.calls.append((market, data_type))
+        if self.error is not None:
+            raise self.error
+        return self.values
 
 
 def test_missing_collection_file_keeps_scheduler_disabled(tmp_path: Path) -> None:
@@ -115,6 +130,69 @@ def test_scheduler_does_not_enqueue_a_partial_calendar_window() -> None:
     with pytest.raises(ValueError, match="trading calendar"):
         scheduler.enqueue_for_date(date(2026, 9, 18))
 
+    assert service.requests == []
+
+
+@pytest.mark.asyncio
+async def test_scheduled_callback_uses_market_calendar_and_enqueues_its_complete_window(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The production callback must use official calendar values rather than weekday arithmetic."""
+
+    import amazingdata_service.jobs.scheduler as scheduler_module
+
+    class FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 9, 18, tzinfo=tz)
+
+    monkeypatch.setattr(scheduler_module, "datetime", FrozenDateTime)
+    schedule = KlineSchedule(True, 18, 0, "Asia/Shanghai", ("600000.SH",), "day", 2, 50)
+    service = RecordingCollectionService()
+    calendar = AsyncCalendarService(
+        ["20260916", "2026-09-17", "2026-09-18T15:00:00+08:00", "2026-09-19"]
+    )
+    scheduler = CollectionScheduler(schedule, service, market_service=calendar)
+
+    await scheduler._run_scheduled_collection()
+
+    assert calendar.calls == [("SH", "str")]
+    assert len(service.requests) == 1
+    assert service.requests[0].begin_date == date(2026, 9, 17)
+    assert service.requests[0].end_date == date(2026, 9, 18)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("values", "error"),
+    [
+        (None, RuntimeError("private calendar failure")),
+        (["20260918"], None),
+    ],
+)
+async def test_scheduled_callback_does_not_enqueue_on_failed_or_incomplete_calendar(
+    monkeypatch: pytest.MonkeyPatch,
+    values: list[str] | None,
+    error: Exception | None,
+) -> None:
+    """A failed or incomplete calendar must not produce a shortened durable collection job."""
+
+    import amazingdata_service.jobs.scheduler as scheduler_module
+
+    class FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 9, 18, tzinfo=tz)
+
+    monkeypatch.setattr(scheduler_module, "datetime", FrozenDateTime)
+    schedule = KlineSchedule(True, 18, 0, "Asia/Shanghai", ("600000.SH",), "day", 2, 50)
+    service = RecordingCollectionService()
+    calendar = AsyncCalendarService(values, error)
+    scheduler = CollectionScheduler(schedule, service, market_service=calendar)
+
+    await scheduler._run_scheduled_collection()
+
+    assert calendar.calls == [("SH", "str")]
     assert service.requests == []
 
 
