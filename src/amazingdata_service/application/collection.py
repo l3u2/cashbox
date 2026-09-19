@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
+from amazingdata_service.core.storage_health import StorageComponent, StorageUnavailableError
 from amazingdata_service.jobs.models import CollectionJob, CollectionRequest
 from amazingdata_service.storage.duckdb import DuckDbRepository
 from amazingdata_service.storage.parquet import KlinePeriod
@@ -21,15 +22,21 @@ class CollectionService:
         repository: DuckDbRepository,
         *,
         on_job_created: Callable[[], None] | None = None,
+        on_storage_failure: Callable[[StorageComponent], None] | None = None,
     ) -> None:
         self._repository = repository
         self._on_job_created = on_job_created
+        self._on_storage_failure = on_storage_failure
 
     def create_kline_job(self, request: CollectionRequest) -> CollectionJob:
         """Validate, persist, and signal a new K-line collection job."""
 
         _validate_request(request)
-        job = self._repository.create_job(request)
+        try:
+            job = self._repository.create_job(request)
+        except Exception as error:
+            self._report_storage_failure("duckdb")
+            raise StorageUnavailableError("Persistent K-line storage is unavailable") from error
         if self._on_job_created is not None:
             self._on_job_created()
         return job
@@ -37,7 +44,15 @@ class CollectionService:
     def get_job(self, job_id: str) -> CollectionJob | None:
         """Return the durable state for one collection job."""
 
-        return self._repository.get_job(job_id)
+        try:
+            return self._repository.get_job(job_id)
+        except Exception as error:
+            self._report_storage_failure("duckdb")
+            raise StorageUnavailableError("Persistent K-line storage is unavailable") from error
+
+    def _report_storage_failure(self, component: StorageComponent) -> None:
+        if self._on_storage_failure is not None:
+            self._on_storage_failure(component)
 
 
 def _validate_request(request: CollectionRequest) -> None:

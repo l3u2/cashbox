@@ -90,6 +90,27 @@ def test_stored_query_uses_normalized_item_shape_and_server_cap(collection_clien
     ]
 
 
+def test_stored_query_storage_failure_downgrades_readiness(collection_client, monkeypatch, tmp_path) -> None:
+    import duckdb
+
+    client, app = collection_client
+
+    def fail_query(**kwargs):
+        raise duckdb.IOException(f"private storage path: {tmp_path}")
+
+    monkeypatch.setattr(app.state.repository, "query_klines", fail_query)
+
+    response = client.get("/api/v1/klines", params=_params())
+    readiness = client.get("/health/ready")
+
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "storage_unavailable"
+    assert str(tmp_path) not in response.text
+    assert readiness.status_code == 503
+    assert readiness.json()["duckdb"] is False
+    assert readiness.json()["parquet"] is True
+
+
 @pytest.mark.parametrize(
     "params",
     [

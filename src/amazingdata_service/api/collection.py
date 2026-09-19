@@ -7,17 +7,19 @@ from datetime import date, datetime
 from typing import Annotated, Self
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from amazingdata_service.api.dependencies import (
     get_collection_service,
     get_duckdb_repository,
     get_stored_query_max_rows,
+    report_storage_failure,
 )
 from amazingdata_service.api.market import KlineItem
 from amazingdata_service.application.collection import CollectionService, InvalidCollectionRequest
 from amazingdata_service.application.market import KLINE_PERIODS
+from amazingdata_service.core.storage_health import StorageUnavailableError
 from amazingdata_service.jobs.models import CollectionJob, CollectionRequest, JobStatus
 from amazingdata_service.storage.duckdb import DuckDbRepository
 
@@ -148,6 +150,7 @@ async def get_collection(
 
 @router.get("/klines", response_model=StoredKlineResponse)
 async def get_stored_klines(
+    request: Request,
     codes: Annotated[list[str], Query(min_length=1)],
     begin_date: date,
     end_date: date,
@@ -158,12 +161,16 @@ async def get_stored_klines(
     """Read normalized K-lines from local Parquet through bounded DuckDB queries."""
 
     validated_codes = _validate_stored_query(codes, begin_date, end_date, period)
-    rows = repository.query_klines(
-        codes=validated_codes,
-        begin_date=begin_date,
-        end_date=end_date,
-        period=period,
-        limit=max_rows,
-    )
+    try:
+        rows = repository.query_klines(
+            codes=validated_codes,
+            begin_date=begin_date,
+            end_date=end_date,
+            period=period,
+            limit=max_rows,
+        )
+    except Exception as error:
+        report_storage_failure(request, "duckdb")
+        raise StorageUnavailableError("Persistent K-line storage is unavailable") from error
     items = [KlineItem.from_row(row) for row in rows]
     return StoredKlineResponse(items=items, count=len(items))

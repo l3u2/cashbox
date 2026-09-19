@@ -183,3 +183,30 @@ async def test_shutdown_stops_collection_before_sdk_and_closes_storage(tmp_path,
 
     assert events.index("worker") < events.index("disconnect")
     assert events.index("disconnect") < events.index("executor") < events.index("repository")
+
+
+@pytest.mark.asyncio
+async def test_stored_query_is_guarded_after_lifespan_shutdown(tmp_path) -> None:
+    app = create_app(Settings(_env_file=None, data_root=str(tmp_path / "data")), CleanupGateway())
+    lifecycle = app.router.lifespan_context(app)
+    await lifecycle.__aenter__()
+    await lifecycle.__aexit__(None, None, None)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+    ) as client:
+        response = await client.get(
+            "/api/v1/klines",
+            params={
+                "codes": "600000.SH",
+                "begin_date": "2026-09-18",
+                "end_date": "2026-09-18",
+                "period": "day",
+            },
+        )
+
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "storage_unavailable"
+    assert app.state.storage_ready is False
+    assert app.state.repository is None
+    assert app.state.store is None

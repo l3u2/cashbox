@@ -3,13 +3,22 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 
+from amazingdata_service.core.storage_health import StorageComponent
 from amazingdata_service.jobs.models import CollectionJob
 from amazingdata_service.sdk.executor import SerializedSdkExecutor
 from amazingdata_service.sdk.ports import KlineQuery
 from amazingdata_service.storage.duckdb import DuckDbRepository
-from amazingdata_service.storage.parquet import ParquetKlineStore
+from amazingdata_service.storage.parquet import ParquetKlineStore, StorageWriteError
+
+
+class _StorageFailure(RuntimeError):
+    """Carry a safe error type after a repository or Parquet operation failed."""
+
+    def __init__(self, component: StorageComponent, error_type: str) -> None:
+        self.component = component
+        self.error_type = error_type
 
 
 class CollectionWorker:
@@ -22,6 +31,7 @@ class CollectionWorker:
         store: ParquetKlineStore,
         executor: SerializedSdkExecutor,
         idle_wait_seconds: float = 1.0,
+        on_storage_failure: Callable[[StorageComponent], None] | None = None,
     ) -> None:
         if idle_wait_seconds <= 0:
             raise ValueError("idle_wait_seconds must be positive")
@@ -29,6 +39,7 @@ class CollectionWorker:
         self._store = store
         self._executor = executor
         self._idle_wait_seconds = min(idle_wait_seconds, 1.0)
+        self._on_storage_failure = on_storage_failure
         self._wake_event = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
         self._accepting_claims = True
@@ -69,15 +80,21 @@ class CollectionWorker:
 
         if not self._accepting_claims:
             return False
-        job = self._repository.claim_next_job()
+        try:
+            job = self._repository.claim_next_job()
+        except Exception:  # noqa: BLE001 - a repository adapter failure must stop claims safely.
+            self._report_storage_failure("duckdb")
+            return False
         if job is None:
             return False
         try:
             await self._process_job(job)
         except asyncio.CancelledError:
             raise
+        except _StorageFailure as error:
+            self._fail_job(job.id, error.error_type)
         except Exception as error:  # noqa: BLE001 - dependencies expose broad failure types.
-            self._repository.fail_job(job.id, type(error).__name__)
+            self._fail_job(job.id, type(error).__name__)
         return True
 
     async def _run(self) -> None:
@@ -96,7 +113,7 @@ class CollectionWorker:
         batches = tuple(_batches(job.request.codes, job.request.batch_size))
         completed_batches = job.completed_batches
         stored_rows = job.stored_rows
-        self._repository.set_progress(
+        self._set_progress(
             job.id,
             total_batches=len(batches),
             completed_batches=completed_batches,
@@ -112,17 +129,54 @@ class CollectionWorker:
                     period=job.request.period,
                 ),
             )
-            result = self._store.upsert(rows)
+            try:
+                result = self._store.upsert(rows)
+            except StorageWriteError as error:
+                self._report_storage_failure("parquet")
+                raise _StorageFailure("parquet", type(error).__name__) from error
             completed_batches += 1
             stored_rows += result.inserted_rows
-            self._repository.set_progress(
+            self._set_progress(
                 job.id,
                 completed_batches=completed_batches,
                 stored_rows=stored_rows,
             )
             if not self._accepting_claims:
                 return
-        self._repository.succeed_job(job.id)
+        try:
+            self._repository.succeed_job(job.id)
+        except Exception as error:
+            self._report_storage_failure("duckdb")
+            raise _StorageFailure("duckdb", type(error).__name__) from error
+
+    def _set_progress(
+        self,
+        job_id: str,
+        *,
+        completed_batches: int,
+        stored_rows: int,
+        total_batches: int | None = None,
+    ) -> None:
+        try:
+            self._repository.set_progress(
+                job_id,
+                completed_batches=completed_batches,
+                stored_rows=stored_rows,
+                total_batches=total_batches,
+            )
+        except Exception as error:
+            self._report_storage_failure("duckdb")
+            raise _StorageFailure("duckdb", type(error).__name__) from error
+
+    def _fail_job(self, job_id: str, error_type: str) -> None:
+        try:
+            self._repository.fail_job(job_id, error_type)
+        except Exception:  # noqa: BLE001 - a failed status write is a storage outage.
+            self._report_storage_failure("duckdb")
+
+    def _report_storage_failure(self, component: StorageComponent) -> None:
+        if self._on_storage_failure is not None:
+            self._on_storage_failure(component)
 
 
 def _batches(codes: tuple[str, ...], batch_size: int) -> Iterator[tuple[str, ...]]:

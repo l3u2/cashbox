@@ -11,11 +11,12 @@ from datetime import UTC, date, datetime
 import pytest
 
 from amazingdata_service.application.collection import CollectionService, InvalidCollectionRequest
+from amazingdata_service.core.storage_health import StorageHealth
 from amazingdata_service.jobs.models import CollectionJob, CollectionRequest, JobStatus
 from amazingdata_service.jobs.worker import CollectionWorker
 from amazingdata_service.sdk.executor import SerializedSdkExecutor
 from amazingdata_service.sdk.ports import KlineQuery, KlineRow
-from amazingdata_service.storage.parquet import WriteResult
+from amazingdata_service.storage.parquet import StorageWriteError, WriteResult
 
 
 class CollectionGateway:
@@ -280,6 +281,33 @@ async def test_worker_masks_credentials_when_job_fails(dependencies: Dependencie
     assert saved.error_summary is not None
     assert "secret" not in saved.error_summary
     assert "private.example" not in saved.error_summary
+
+
+@pytest.mark.asyncio
+async def test_worker_parquet_failure_downgrades_only_parquet_health(
+    dependencies: Dependencies, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    health = StorageHealth()
+    health.mark_ready("duckdb")
+    health.mark_ready("parquet")
+    job = dependencies.repository.create_job(request())
+
+    def fail_write(rows):
+        raise StorageWriteError("private storage path")
+
+    monkeypatch.setattr(dependencies.store, "upsert", fail_write)
+    worker = CollectionWorker(
+        **dependencies.as_kwargs(), on_storage_failure=health.mark_unavailable
+    )
+
+    assert await worker.run_once() is True
+    saved = dependencies.repository.get_job(job.id)
+    assert saved is not None
+    assert saved.status is JobStatus.FAILED
+    assert saved.error_summary == "StorageWriteError: Collection failed."
+    assert health.duckdb_ready is True
+    assert health.parquet_ready is False
+    assert health.ready is False
 
 
 @pytest.mark.parametrize(

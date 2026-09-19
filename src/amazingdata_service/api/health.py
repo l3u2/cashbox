@@ -26,16 +26,17 @@ def ready(request: Request) -> JSONResponse:
             detail=None,
         )
     degraded = request.app.state.sdk_executor.degraded
+    storage_health = request.app.state.storage_health
     body = {
         "sdk_available": status.available,
         "sdk_logged_in": status.logged_in,
         "sdk_version": status.version,
         "endpoint_index": status.endpoint_index,
         "degraded": degraded,
-        "duckdb": getattr(request.app.state, "duckdb_ready", False),
-        "parquet": getattr(request.app.state, "parquet_ready", False),
+        "duckdb": storage_health.duckdb_ready,
+        "parquet": storage_health.parquet_ready,
     }
-    storage_ready = getattr(request.app.state, "storage_ready", False)
+    storage_ready = storage_health.ready
     return JSONResponse(
         status_code=200 if status.logged_in and not degraded and storage_ready else 503,
         content=body,

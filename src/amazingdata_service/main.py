@@ -26,6 +26,7 @@ from amazingdata_service.core.errors import (
     SdkUnavailableError,
     SdkUpstreamError,
 )
+from amazingdata_service.core.storage_health import StorageComponent, StorageHealth
 from amazingdata_service.jobs.worker import CollectionWorker
 from amazingdata_service.sdk.executor import SerializedSdkExecutor
 from amazingdata_service.sdk.ports import AmazingDataGateway
@@ -43,6 +44,23 @@ def _error_response(request: Request, status_code: int, code: str, message: str)
     )
 
 
+def _sync_storage_state(app: FastAPI) -> None:
+    health: StorageHealth = app.state.storage_health
+    app.state.storage_ready = health.ready
+    app.state.duckdb_ready = health.duckdb_ready
+    app.state.parquet_ready = health.parquet_ready
+
+
+def _mark_storage_ready(app: FastAPI, component: StorageComponent) -> None:
+    app.state.storage_health.mark_ready(component)
+    _sync_storage_state(app)
+
+
+def _mark_storage_unavailable(app: FastAPI, component: StorageComponent) -> None:
+    app.state.storage_health.mark_unavailable(component)
+    _sync_storage_state(app)
+
+
 def create_app(
     settings: Settings | None = None,
     gateway: AmazingDataGateway | None = None,
@@ -56,6 +74,8 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        app.state.storage_health.reset()
+        _sync_storage_state(app)
         repository: DuckDbRepository | None = None
         try:
             data_root = Path(configured_settings.data_root)
@@ -63,7 +83,7 @@ def create_app(
             data_root.mkdir(parents=True, exist_ok=True)
             parquet_root.mkdir(parents=True, exist_ok=True)
             store = ParquetKlineStore(parquet_root)
-            app.state.parquet_ready = True
+            _mark_storage_ready(app, "parquet")
             repository = DuckDbRepository(data_root / "catalog.duckdb", parquet_root)
             repository.initialize()
             repository.interrupt_running_jobs()
@@ -71,8 +91,13 @@ def create_app(
                 repository=repository,
                 store=store,
                 executor=executor,
+                on_storage_failure=lambda component: _mark_storage_unavailable(app, component),
             )
-            service = CollectionService(repository, on_job_created=worker.notify)
+            service = CollectionService(
+                repository,
+                on_job_created=worker.notify,
+                on_storage_failure=lambda component: _mark_storage_unavailable(app, component),
+            )
             worker.start()
             app.state.repository = repository
             app.state.store = store
@@ -81,11 +106,9 @@ def create_app(
             app.state.collection_service = service
             app.state.worker = worker
             app.state.collection_worker = worker
-            app.state.duckdb_ready = True
-            app.state.storage_ready = True
+            _mark_storage_ready(app, "duckdb")
         except Exception:  # noqa: BLE001 - storage failure must not prevent liveness.
-            app.state.storage_ready = False
-            app.state.duckdb_ready = False
+            _mark_storage_unavailable(app, "duckdb")
             app.state.repository = None
             app.state.store = None
             app.state.parquet_store = None
@@ -142,6 +165,15 @@ def create_app(
             finally:
                 executor.shutdown()
                 repository = app.state.repository
+                _mark_storage_unavailable(app, "duckdb")
+                _mark_storage_unavailable(app, "parquet")
+                app.state.repository = None
+                app.state.store = None
+                app.state.parquet_store = None
+                app.state.service = None
+                app.state.collection_service = None
+                app.state.worker = None
+                app.state.collection_worker = None
                 if repository is not None:
                     try:
                         repository.close()
@@ -154,9 +186,8 @@ def create_app(
     app.state.sdk_executor = executor
     app.state.market_service = MarketService(executor, configured_settings)
     app.state.realtime_config = realtime_config
-    app.state.storage_ready = False
-    app.state.duckdb_ready = False
-    app.state.parquet_ready = False
+    app.state.storage_health = StorageHealth()
+    _sync_storage_state(app)
     app.state.repository = None
     app.state.store = None
     app.state.parquet_store = None
