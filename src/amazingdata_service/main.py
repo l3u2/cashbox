@@ -1,13 +1,91 @@
-from fastapi import FastAPI
+from __future__ import annotations
+
+from contextlib import asynccontextmanager
+from uuid import uuid4
+
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 
 from amazingdata_service.api.health import router as health_router
+from amazingdata_service.api.market import router as market_router
+from amazingdata_service.application.market import InvalidMarketRequest, MarketService
 from amazingdata_service.core.config import Settings
+from amazingdata_service.core.errors import (
+    SdkAuthenticationError,
+    SdkTimeoutError,
+    SdkUnavailableError,
+    SdkUpstreamError,
+)
+from amazingdata_service.sdk.executor import SerializedSdkExecutor
+from amazingdata_service.sdk.ports import AmazingDataGateway
+from amazingdata_service.sdk.real import RealAmazingDataGateway
 
 
-def create_app(settings: Settings | None = None) -> FastAPI:
-    """Create the HTTP application without constructing the SDK."""
+def _error_response(request: Request, status_code: int, code: str, message: str) -> JSONResponse:
+    request_id = getattr(request.state, "request_id", uuid4().hex)
+    return JSONResponse(
+        status_code=status_code,
+        content={"error": {"code": code, "message": message, "request_id": request_id}},
+    )
 
-    app = FastAPI()
-    app.state.settings = settings or Settings()
+
+def create_app(
+    settings: Settings | None = None,
+    gateway: AmazingDataGateway | None = None,
+) -> FastAPI:
+    """Create an app with a lazily constructed SDK adapter or injectable fake gateway."""
+
+    configured_settings = settings or Settings()
+    configured_gateway = gateway if gateway is not None else RealAmazingDataGateway(configured_settings)
+    executor = SerializedSdkExecutor(configured_gateway, configured_settings.sdk_timeout_seconds)
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI):
+        try:
+            await executor.call("connect")
+        except (SdkAuthenticationError, SdkUnavailableError, SdkUpstreamError, SdkTimeoutError):
+            pass
+        yield
+        executor.shutdown(wait=not executor.degraded)
+
+    app = FastAPI(lifespan=lifespan)
+    app.state.settings = configured_settings
+    app.state.gateway = configured_gateway
+    app.state.sdk_executor = executor
+    app.state.market_service = MarketService(executor, configured_settings)
+
+    @app.middleware("http")
+    async def add_request_id(request: Request, call_next):
+        request_id = request.headers.get("X-Request-ID") or uuid4().hex
+        request.state.request_id = request_id
+        response = await call_next(request)
+        response.headers["X-Request-ID"] = request_id
+        return response
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_error(request: Request, _: RequestValidationError) -> JSONResponse:
+        return _error_response(request, 422, "validation_error", "Request validation failed.")
+
+    @app.exception_handler(InvalidMarketRequest)
+    async def invalid_market_request(request: Request, _: InvalidMarketRequest) -> JSONResponse:
+        return _error_response(request, 422, "validation_error", "Request validation failed.")
+
+    @app.exception_handler(SdkTimeoutError)
+    async def sdk_timeout(request: Request, _: SdkTimeoutError) -> JSONResponse:
+        return _error_response(request, 504, "sdk_timeout", "The market data request timed out.")
+
+    @app.exception_handler(SdkUpstreamError)
+    async def sdk_upstream(request: Request, _: SdkUpstreamError) -> JSONResponse:
+        return _error_response(request, 502, "sdk_upstream_error", "The market data service failed.")
+
+    @app.exception_handler(SdkAuthenticationError)
+    @app.exception_handler(SdkUnavailableError)
+    async def sdk_unavailable(
+        request: Request, _: SdkAuthenticationError | SdkUnavailableError
+    ) -> JSONResponse:
+        return _error_response(request, 503, "sdk_unavailable", "The market data service is unavailable.")
+
     app.include_router(health_router)
+    app.include_router(market_router)
     return app
