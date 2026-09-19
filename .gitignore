@@ -8,4 +8,5 @@ __pycache__/
 .ruff_cache/
 .superpowers/
 *.py[cod]
+*.egg-info/
 AmazingData开发手册.pdf

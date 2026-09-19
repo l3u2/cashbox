@@ -1,0 +1,11 @@
+[schedule]
+enabled = false
+
+[collection]
+codes = []
+periods = []
+batch_size = 100
+
+[realtime]
+codes = []
+periods = []
