@@ -158,15 +158,18 @@ def create_app(
                     configured_gateway,
                     app.state.repository,
                     batch_size=min(configured_settings.max_query_codes, 100),
+                    sdk_executor=executor,
+                    storage_executor=storage_executor,
                 )
                 limit_up_scheduler = LimitUpScreenScheduler(
                     collection_config.limit_up_screen,
                     screen_job,
                     app.state.repository,
+                    storage_executor=storage_executor,
                 )
                 app.state.limit_up_screen_scheduler = limit_up_scheduler
                 limit_up_scheduler.start()
-                limit_up_scheduler.catch_up(datetime.now(ZoneInfo("Asia/Shanghai")))
+                await limit_up_scheduler.catch_up(datetime.now(ZoneInfo("Asia/Shanghai")))
             hub = RealtimeHub(realtime_config.client_queue_size)
             app.state.realtime_hub = hub
             app.state.realtime_runner = None

@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Sequence
 from datetime import date, datetime
-from typing import Protocol
+from typing import Any, Protocol
 
 from amazingdata_service.application.limit_up_screen import (
     IndustryMembership,
@@ -14,8 +14,9 @@ from amazingdata_service.application.limit_up_screen import (
     StockDay,
     build_screen,
 )
-from amazingdata_service.core.errors import SdkError
+from amazingdata_service.sdk.executor import SerializedSdkExecutor
 from amazingdata_service.storage.duckdb import DuckDbRepository, ScreenRunStatus
+from amazingdata_service.storage.executor import SerializedStorageExecutor
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -48,66 +49,74 @@ class LimitUpScreenJob:
         repository: DuckDbRepository,
         *,
         batch_size: int,
+        sdk_executor: SerializedSdkExecutor,
+        storage_executor: SerializedStorageExecutor,
         logger: logging.Logger | None = None,
     ) -> None:
         if batch_size < 1:
             raise ValueError("batch_size must be positive")
-        self._gateway = gateway
+        del gateway
         self._repository = repository
         self._batch_size = batch_size
+        self._sdk_executor = sdk_executor
+        self._storage_executor = storage_executor
         self._logger = logger or _LOGGER
 
-    def is_shenzhen_trading_day(self, trade_date: date) -> bool:
+    async def is_shenzhen_trading_day(self, trade_date: date) -> bool:
         """Return whether ``trade_date`` appears on the SDK Shenzhen calendar."""
 
-        return trade_date in _parse_calendar(self._gateway.get_calendar("SZ", "str"))
+        calendar = await self._sdk_call("get_calendar", "SZ", "str")
+        return trade_date in _parse_calendar(calendar)
 
-    def run(self, trade_date: date) -> str:
+    async def run(self, trade_date: date) -> str:
         """Execute screening for ``trade_date`` and return the persisted status value."""
 
         try:
-            trading_dates = _parse_calendar(self._gateway.get_calendar("SZ", "str"))
+            calendar = await self._sdk_call("get_calendar", "SZ", "str")
+            trading_dates = _parse_calendar(calendar)
             if trade_date not in trading_dates:
-                self._persist(trade_date, ScreenRunStatus.SKIPPED, None)
-                self._log_run(trade_date, "skipped", None)
+                await self._persist(trade_date, ScreenRunStatus.SKIPPED, None)
+                self._log_fixed_status(trade_date, "skipped")
                 return ScreenRunStatus.SKIPPED.value
 
             previous = _previous_trading_date(trading_dates, trade_date)
             if previous is None:
-                self._persist(trade_date, ScreenRunStatus.FAILED, None)
-                self._log_run(trade_date, "failed", None)
+                await self._persist(trade_date, ScreenRunStatus.FAILED, None)
+                self._log_fixed_status(trade_date, "failed")
                 return ScreenRunStatus.FAILED.value
 
-            codes = self._gateway.get_shenzhen_stock_codes()
-            today_rows, previous_rows = self._load_stock_days(codes, previous, trade_date)
-            memberships = self._gateway.get_level2_memberships()
+            codes = await self._sdk_call("get_shenzhen_stock_codes")
+            today_rows, previous_rows = await self._load_stock_days(codes, previous, trade_date)
+            memberships = await self._sdk_call("get_level2_memberships")
             result = build_screen(today_rows, previous_rows, memberships, trade_date)
 
             missing = _missing_winner_codes(result, memberships, today_rows, trade_date)
             if missing:
-                extra_today, extra_previous = self._load_stock_days(
+                extra_today, extra_previous = await self._load_stock_days(
                     tuple(missing), previous, trade_date
                 )
                 today_rows = _merge_stock_days(today_rows, extra_today)
                 previous_rows = _merge_stock_days(previous_rows, extra_previous)
                 result = build_screen(today_rows, previous_rows, memberships, trade_date)
 
-            names = self._gateway.get_security_names(_result_codes(result))
+            names = await self._sdk_call("get_security_names", _result_codes(result))
             result = _apply_names(result, names)
             status = (
                 ScreenRunStatus.SUCCEEDED
                 if result.status == "succeeded"
                 else ScreenRunStatus.INCOMPLETE
             )
-            self._persist(trade_date, status, result)
-            self._log_run(trade_date, status.value, result)
+            await self._persist(trade_date, status, result)
+            self._log_fixed_status(trade_date, status.value, result)
             return status.value
-        except SdkError:
-            self._persist(trade_date, ScreenRunStatus.FAILED, None)
-            self._log_run(trade_date, "failed", None)
+        except Exception:  # noqa: BLE001 - source, calc, and persist share one failure row.
+            await self._record_failure(trade_date)
             return ScreenRunStatus.FAILED.value
 
-    def _load_stock_days(
+    async def _sdk_call(self, method_name: str, *args: Any) -> Any:
+        return await self._sdk_executor.call(method_name, *args)
+
+    async def _load_stock_days(
         self,
         codes: Sequence[str],
         begin_date: date,
@@ -116,7 +125,7 @@ class LimitUpScreenJob:
         today_rows: list[StockDay] = []
         previous_rows: list[StockDay] = []
         for batch in _batches(tuple(codes), self._batch_size):
-            rows = self._gateway.get_stock_days(batch, begin_date, end_date)
+            rows = await self._sdk_call("get_stock_days", batch, begin_date, end_date)
             for row in rows:
                 if row.trade_date == end_date:
                     today_rows.append(row)
@@ -124,15 +133,35 @@ class LimitUpScreenJob:
                     previous_rows.append(row)
         return tuple(today_rows), tuple(previous_rows)
 
-    def _persist(
+    async def _persist(
         self,
         trade_date: date,
         status: ScreenRunStatus,
         result: ScreenResult | None,
     ) -> None:
-        self._repository.replace_limit_up_screen(trade_date, status, result, None)
+        await self._storage_executor.call(
+            "duckdb",
+            self._repository.replace_limit_up_screen,
+            trade_date,
+            status,
+            result,
+            None,
+        )
 
-    def _log_run(self, trade_date: date, status: str, result: ScreenResult | None) -> None:
+    async def _record_failure(self, trade_date: date) -> None:
+        try:
+            await self._persist(trade_date, ScreenRunStatus.FAILED, None)
+        except Exception:  # noqa: BLE001 - a failed status write must not leak exception text.
+            self._log_fixed_status(trade_date, "failed")
+            return
+        self._log_fixed_status(trade_date, "failed")
+
+    def _log_fixed_status(
+        self,
+        trade_date: date,
+        status: str,
+        result: ScreenResult | None = None,
+    ) -> None:
         industry_counts: dict[str, int] = {}
         pick_codes: list[str] = []
         if result is not None:

@@ -160,7 +160,7 @@ class DuckDbRepository:
             if result.winner is not None:
                 winner_code = result.winner.industry_code
                 winner_name = result.winner.industry_name
-            first_limit_count = len(result.first_limits)
+            first_limit_count = len({first.code for first, _industry in result.first_limits})
             pick_count = len(result.picks)
 
         with self._transaction():
@@ -271,6 +271,23 @@ class DuckDbRepository:
         if row is None:
             return None
         return (row[0], row[1])
+
+    def get_limit_up_screen_first_limit_count(self, trade_date: date) -> int | None:
+        """Return the stored distinct first-limit stock count, or ``None``."""
+
+        with self._lock:
+            self._require_open()
+            row = self._connection.execute(
+                """
+                SELECT first_limit_count
+                FROM limit_up_screen_runs
+                WHERE trade_date = ?
+                """,
+                [trade_date],
+            ).fetchone()
+        if row is None or row[0] is None:
+            return None
+        return int(row[0])
 
     def count_limit_up_screen_rows(self, trade_date: date) -> dict[str, int]:
         """Return detail-row counts for industries, first limits, and picks."""

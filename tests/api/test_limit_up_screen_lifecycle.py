@@ -49,9 +49,9 @@ async def test_enabled_screen_starts_after_storage_and_stops_before_sdk_logout(
         self.catch_up_calls = 0
         self.stopped_before_logout = False
 
-    def catch_up(self, now=None) -> None:
+    async def catch_up(self, now=None) -> None:
         self.catch_up_calls += 1
-        original_catch_up(self, now)
+        await original_catch_up(self, now)
 
     def shutdown(self) -> None:
         self.stopped_before_logout = gateway.disconnect_calls == 0

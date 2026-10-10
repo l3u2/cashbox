@@ -13,6 +13,7 @@ from amazingdata_service.core.config import LimitUpScreenConfig
 from amazingdata_service.core.errors import SdkError
 from amazingdata_service.jobs.limit_up_screen import LimitUpScreenJob
 from amazingdata_service.storage.duckdb import DuckDbRepository
+from amazingdata_service.storage.executor import SerializedStorageExecutor
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -26,11 +27,13 @@ class LimitUpScreenScheduler:
         job: LimitUpScreenJob,
         repository: DuckDbRepository,
         *,
+        storage_executor: SerializedStorageExecutor,
         clock: Callable[[], datetime] | None = None,
     ) -> None:
         self._config = config
         self._job = job
         self._repository = repository
+        self._storage_executor = storage_executor
         self._clock = clock or (lambda: datetime.now(ZoneInfo(config.timezone)))
         self._scheduler = AsyncIOScheduler(timezone=ZoneInfo(config.timezone))
         self._started = False
@@ -72,7 +75,7 @@ class LimitUpScreenScheduler:
         self._scheduler.shutdown(wait=False)
         self._started = False
 
-    def catch_up(self, now: datetime | None = None) -> None:
+    async def catch_up(self, now: datetime | None = None) -> None:
         """Run once after close when today's screen is missing or failed."""
 
         if not self._config.enabled:
@@ -85,23 +88,27 @@ class LimitUpScreenScheduler:
         if (current.hour, current.minute) < (self._config.hour, self._config.minute):
             return
         trade_date = current.date()
-        existing = self._repository.get_limit_up_screen_run(trade_date)
+        existing = await self._storage_executor.call(
+            "duckdb",
+            self._repository.get_limit_up_screen_run,
+            trade_date,
+        )
         if existing is not None and existing[0] not in {"failed"}:
             return
         try:
-            if not self._job.is_shenzhen_trading_day(trade_date):
+            if not await self._job.is_shenzhen_trading_day(trade_date):
                 return
         except SdkError:
             _LOGGER.warning(
                 "limit_up_screen catch_up skipped because the trading calendar is unavailable"
             )
             return
-        self._job.run(trade_date)
+        await self._job.run(trade_date)
 
-    def _run_scheduled(self) -> None:
+    async def _run_scheduled(self) -> None:
         current = self._clock()
         if current.tzinfo is None:
             current = current.replace(tzinfo=ZoneInfo(self._config.timezone))
         else:
             current = current.astimezone(ZoneInfo(self._config.timezone))
-        self._job.run(current.date())
+        await self._job.run(current.date())

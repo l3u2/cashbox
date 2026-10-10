@@ -90,4 +90,5 @@ def test_replace_persists_multi_industry_first_limit_and_pick(tmp_path: Path) ->
         "first_limits": 2,
         "picks": 1,
     }
+    assert repository.get_limit_up_screen_first_limit_count(trade_date) == 1
     repository.close()

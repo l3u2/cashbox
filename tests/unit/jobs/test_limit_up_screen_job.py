@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import date, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -19,9 +19,13 @@ from amazingdata_service.application.limit_up_screen import (
 )
 from amazingdata_service.core.config import CollectionConfig, LimitUpScreenConfig
 from amazingdata_service.core.errors import SdkUpstreamError
+from amazingdata_service.core.storage_health import StorageHealth
 from amazingdata_service.jobs.limit_up_scheduler import LimitUpScreenScheduler
 from amazingdata_service.jobs.limit_up_screen import LimitUpScreenJob
+from amazingdata_service.sdk.executor import SerializedSdkExecutor
+from amazingdata_service.sdk.normalize import DataShapeError
 from amazingdata_service.storage.duckdb import DuckDbRepository, ScreenRunStatus
+from amazingdata_service.storage.executor import SerializedStorageExecutor
 
 
 def _day(
@@ -77,6 +81,8 @@ class ScriptedScreenGateway:
         names: dict[str, str] | None = None,
         fail_after_stock_load: bool = False,
         fail_on_calendar: bool = False,
+        stock_day_error: BaseException | None = None,
+        membership_error: BaseException | None = None,
     ) -> None:
         self._calendar = tuple(calendar)
         self._codes = tuple(codes) if codes is not None else ("000001.SZ",)
@@ -85,6 +91,8 @@ class ScriptedScreenGateway:
         self._names = dict(names or {})
         self.fail_after_stock_load = fail_after_stock_load
         self.fail_on_calendar = fail_on_calendar
+        self.stock_day_error = stock_day_error
+        self.membership_error = membership_error
         self.stock_day_calls = 0
         self.stock_day_batches: list[tuple[str, ...]] = []
         self.run_count = 0
@@ -109,6 +117,8 @@ class ScriptedScreenGateway:
     ) -> tuple[StockDay, ...]:
         self.stock_day_calls += 1
         self.stock_day_batches.append(codes)
+        if self.stock_day_error is not None:
+            raise self.stock_day_error
         if self.fail_after_stock_load:
             raise SdkUpstreamError("AmazingData request failed")
         selected = {
@@ -122,6 +132,8 @@ class ScriptedScreenGateway:
         )
 
     def get_level2_memberships(self) -> tuple[IndustryMembership, ...]:
+        if self.membership_error is not None:
+            raise self.membership_error
         return self._memberships
 
     def get_security_names(self, codes: tuple[str, ...]) -> dict[str, str]:
@@ -137,17 +149,64 @@ def repository(tmp_path: Path) -> DuckDbRepository:
     repo.close()
 
 
-def test_non_trading_day_writes_skipped_without_loading_stocks(repository: DuckDbRepository) -> None:
+def _job(
+    gateway: ScriptedScreenGateway,
+    repository: DuckDbRepository,
+    *,
+    batch_size: int = 100,
+    timeout_seconds: float = 5,
+) -> tuple[LimitUpScreenJob, SerializedSdkExecutor, SerializedStorageExecutor]:
+    sdk_executor = SerializedSdkExecutor(gateway, timeout_seconds=timeout_seconds)
+    health = StorageHealth()
+    health.mark_ready("duckdb")
+    health.mark_ready("parquet")
+    storage_executor = SerializedStorageExecutor(health, lambda _component: None)
+    job = LimitUpScreenJob(
+        gateway,
+        repository,
+        batch_size=batch_size,
+        sdk_executor=sdk_executor,
+        storage_executor=storage_executor,
+    )
+    return job, sdk_executor, storage_executor
+
+
+def _scheduler(
+    config: LimitUpScreenConfig,
+    job: LimitUpScreenJob,
+    repository: DuckDbRepository,
+    storage_executor: SerializedStorageExecutor,
+    *,
+    clock: Callable[[], datetime] | None = None,
+) -> LimitUpScreenScheduler:
+    return LimitUpScreenScheduler(
+        config,
+        job,
+        repository,
+        storage_executor=storage_executor,
+        clock=clock,
+    )
+
+
+@pytest.mark.asyncio
+async def test_non_trading_day_writes_skipped_without_loading_stocks(
+    repository: DuckDbRepository,
+) -> None:
     gateway = ScriptedScreenGateway(calendar=("20260929",))
-    job = LimitUpScreenJob(gateway, repository, batch_size=100)
+    job, sdk_executor, storage_executor = _job(gateway, repository)
 
-    assert job.run(date(2026, 9, 30)) == "skipped"
-    assert gateway.stock_day_calls == 0
-    assert gateway.run_count == 0
-    assert repository.get_limit_up_screen_run(date(2026, 9, 30))[0] == "skipped"
+    try:
+        assert await job.run(date(2026, 9, 30)) == "skipped"
+        assert gateway.stock_day_calls == 0
+        assert gateway.run_count == 0
+        assert repository.get_limit_up_screen_run(date(2026, 9, 30))[0] == "skipped"
+    finally:
+        sdk_executor.shutdown()
+        await storage_executor.shutdown(None, timeout_seconds=1)
 
 
-def test_source_failure_discards_details_and_catch_up_skips_success(
+@pytest.mark.asyncio
+async def test_source_failure_discards_details_and_catch_up_skips_success(
     repository: DuckDbRepository,
 ) -> None:
     today = date(2026, 9, 30)
@@ -161,22 +220,33 @@ def test_source_failure_discards_details_and_catch_up_skips_success(
         ),
         fail_after_stock_load=True,
     )
-    job = LimitUpScreenJob(gateway, repository, batch_size=100)
-    assert job.run(today) == "failed"
-    assert repository.count_limit_up_screen_rows(today)["first_limits"] == 0
-    assert repository.get_limit_up_screen_run(today) == ("failed", "Screen failed.")
+    job, sdk_executor, storage_executor = _job(gateway, repository)
+    try:
+        assert await job.run(today) == "failed"
+        assert repository.count_limit_up_screen_rows(today)["first_limits"] == 0
+        assert repository.get_limit_up_screen_run(today) == ("failed", "Screen failed.")
 
-    gateway.fail_after_stock_load = False
-    result = _successful_result()
-    repository.replace_limit_up_screen(today, ScreenRunStatus.SUCCEEDED, result, None)
-    config = LimitUpScreenConfig(True, 16, 10, "Asia/Shanghai")
-    after_close = datetime(2026, 9, 30, 16, 15, tzinfo=ZoneInfo("Asia/Shanghai"))
-    LimitUpScreenScheduler(config, job, repository, clock=lambda: after_close).catch_up()
+        gateway.fail_after_stock_load = False
+        result = _successful_result()
+        repository.replace_limit_up_screen(today, ScreenRunStatus.SUCCEEDED, result, None)
+        config = LimitUpScreenConfig(True, 16, 10, "Asia/Shanghai")
+        after_close = datetime(2026, 9, 30, 16, 15, tzinfo=ZoneInfo("Asia/Shanghai"))
+        await _scheduler(
+            config,
+            job,
+            repository,
+            storage_executor,
+            clock=lambda: after_close,
+        ).catch_up()
 
-    assert gateway.run_count == 1
+        assert gateway.run_count == 1
+    finally:
+        sdk_executor.shutdown()
+        await storage_executor.shutdown(None, timeout_seconds=1)
 
 
-def test_batch_boundary_splits_exactly_at_batch_size(repository: DuckDbRepository) -> None:
+@pytest.mark.asyncio
+async def test_batch_boundary_splits_exactly_at_batch_size(repository: DuckDbRepository) -> None:
     today = date(2026, 9, 30)
     previous = date(2026, 9, 29)
     codes = tuple(f"{index:06d}.SZ" for index in range(1, 102))
@@ -190,17 +260,22 @@ def test_batch_boundary_splits_exactly_at_batch_size(repository: DuckDbRepositor
         stock_days=stock_days,
         memberships=(),
     )
-    job = LimitUpScreenJob(gateway, repository, batch_size=100)
+    job, sdk_executor, storage_executor = _job(gateway, repository)
 
-    status = job.run(today)
+    try:
+        status = await job.run(today)
 
-    assert status in {"succeeded", "incomplete"}
-    assert gateway.stock_day_batches[0] == codes[:100]
-    assert gateway.stock_day_batches[1] == codes[100:]
-    assert len(gateway.stock_day_batches) == 2
+        assert status in {"succeeded", "incomplete"}
+        assert gateway.stock_day_batches[0] == codes[:100]
+        assert gateway.stock_day_batches[1] == codes[100:]
+        assert len(gateway.stock_day_batches) == 2
+    finally:
+        sdk_executor.shutdown()
+        await storage_executor.shutdown(None, timeout_seconds=1)
 
 
-def test_missing_winning_industry_quotes_are_fetched_once(
+@pytest.mark.asyncio
+async def test_missing_winning_industry_quotes_are_fetched_once(
     repository: DuckDbRepository,
 ) -> None:
     today = date(2026, 9, 30)
@@ -221,20 +296,25 @@ def test_missing_winning_industry_quotes_are_fetched_once(
         ),
         names={"000001.SZ": "平安银行", "600001.SH": "沪市候选", "600002.SH": "沪市二"},
     )
-    job = LimitUpScreenJob(gateway, repository, batch_size=100)
+    job, sdk_executor, storage_executor = _job(gateway, repository)
 
-    status = job.run(today)
+    try:
+        status = await job.run(today)
 
-    assert status == "succeeded"
-    run = repository.get_limit_up_screen_run(today)
-    assert run is not None and run[0] == "succeeded"
-    assert repository.count_limit_up_screen_rows(today)["picks"] == 2
-    # Initial SZ batch plus one follow-up batch for missing winner constituents.
-    assert len(gateway.stock_day_batches) == 2
-    assert set(gateway.stock_day_batches[1]) == {"600001.SH", "600002.SH"}
+        assert status == "succeeded"
+        run = repository.get_limit_up_screen_run(today)
+        assert run is not None and run[0] == "succeeded"
+        assert repository.count_limit_up_screen_rows(today)["picks"] == 2
+        # Initial SZ batch plus one follow-up batch for missing winner constituents.
+        assert len(gateway.stock_day_batches) == 2
+        assert set(gateway.stock_day_batches[1]) == {"600001.SH", "600002.SH"}
+    finally:
+        sdk_executor.shutdown()
+        await storage_executor.shutdown(None, timeout_seconds=1)
 
 
-def test_incomplete_result_blocks_catch_up(repository: DuckDbRepository) -> None:
+@pytest.mark.asyncio
+async def test_incomplete_result_blocks_catch_up(repository: DuckDbRepository) -> None:
     today = date(2026, 9, 30)
     previous = date(2026, 9, 29)
     gateway = ScriptedScreenGateway(
@@ -250,19 +330,30 @@ def test_incomplete_result_blocks_catch_up(repository: DuckDbRepository) -> None
             IndustryMembership("A", "电池", "600001.SH", date(2020, 1, 1), None),
         ),
     )
-    job = LimitUpScreenJob(gateway, repository, batch_size=100)
-    assert job.run(today) == "incomplete"
-    assert repository.get_limit_up_screen_run(today)[0] == "incomplete"
-    initial_runs = gateway.run_count
+    job, sdk_executor, storage_executor = _job(gateway, repository)
+    try:
+        assert await job.run(today) == "incomplete"
+        assert repository.get_limit_up_screen_run(today)[0] == "incomplete"
+        initial_runs = gateway.run_count
 
-    config = LimitUpScreenConfig(True, 16, 10, "Asia/Shanghai")
-    after_close = datetime(2026, 9, 30, 16, 15, tzinfo=ZoneInfo("Asia/Shanghai"))
-    LimitUpScreenScheduler(config, job, repository, clock=lambda: after_close).catch_up()
+        config = LimitUpScreenConfig(True, 16, 10, "Asia/Shanghai")
+        after_close = datetime(2026, 9, 30, 16, 15, tzinfo=ZoneInfo("Asia/Shanghai"))
+        await _scheduler(
+            config,
+            job,
+            repository,
+            storage_executor,
+            clock=lambda: after_close,
+        ).catch_up()
 
-    assert gateway.run_count == initial_runs
+        assert gateway.run_count == initial_runs
+    finally:
+        sdk_executor.shutdown()
+        await storage_executor.shutdown(None, timeout_seconds=1)
 
 
-def test_catch_up_runs_when_missing_after_close(repository: DuckDbRepository) -> None:
+@pytest.mark.asyncio
+async def test_catch_up_runs_when_missing_after_close(repository: DuckDbRepository) -> None:
     today = date(2026, 9, 30)
     previous = date(2026, 9, 29)
     gateway = ScriptedScreenGateway(
@@ -281,26 +372,47 @@ def test_catch_up_runs_when_missing_after_close(repository: DuckDbRepository) ->
         ),
         names={"600001.SH": "一", "600002.SH": "二"},
     )
-    job = LimitUpScreenJob(gateway, repository, batch_size=100)
+    job, sdk_executor, storage_executor = _job(gateway, repository)
     config = LimitUpScreenConfig(True, 16, 10, "Asia/Shanghai")
     after_close = datetime(2026, 9, 30, 16, 10, tzinfo=ZoneInfo("Asia/Shanghai"))
 
-    LimitUpScreenScheduler(config, job, repository, clock=lambda: after_close).catch_up()
+    try:
+        await _scheduler(
+            config,
+            job,
+            repository,
+            storage_executor,
+            clock=lambda: after_close,
+        ).catch_up()
 
-    assert gateway.run_count == 1
-    assert repository.get_limit_up_screen_run(today)[0] == "succeeded"
+        assert gateway.run_count == 1
+        assert repository.get_limit_up_screen_run(today)[0] == "succeeded"
+    finally:
+        sdk_executor.shutdown()
+        await storage_executor.shutdown(None, timeout_seconds=1)
 
 
-def test_catch_up_skips_before_configured_time(repository: DuckDbRepository) -> None:
+@pytest.mark.asyncio
+async def test_catch_up_skips_before_configured_time(repository: DuckDbRepository) -> None:
     gateway = ScriptedScreenGateway(calendar=("20260930",))
-    job = LimitUpScreenJob(gateway, repository, batch_size=100)
+    job, sdk_executor, storage_executor = _job(gateway, repository)
     config = LimitUpScreenConfig(True, 16, 10, "Asia/Shanghai")
     before_close = datetime(2026, 9, 30, 16, 9, tzinfo=ZoneInfo("Asia/Shanghai"))
 
-    LimitUpScreenScheduler(config, job, repository, clock=lambda: before_close).catch_up()
+    try:
+        await _scheduler(
+            config,
+            job,
+            repository,
+            storage_executor,
+            clock=lambda: before_close,
+        ).catch_up()
 
-    assert gateway.run_count == 0
-    assert repository.get_limit_up_screen_run(date(2026, 9, 30)) is None
+        assert gateway.run_count == 0
+        assert repository.get_limit_up_screen_run(date(2026, 9, 30)) is None
+    finally:
+        sdk_executor.shutdown()
+        await storage_executor.shutdown(None, timeout_seconds=1)
 
 
 @pytest.mark.asyncio
@@ -308,15 +420,19 @@ async def test_scheduler_start_registers_one_coalesced_cron_job(
     repository: DuckDbRepository,
 ) -> None:
     gateway = ScriptedScreenGateway(calendar=("20260930",))
-    job = LimitUpScreenJob(gateway, repository, batch_size=100)
+    job, sdk_executor, storage_executor = _job(gateway, repository)
     config = LimitUpScreenConfig(True, 16, 10, "Asia/Shanghai")
-    scheduler = LimitUpScreenScheduler(config, job, repository)
+    scheduler = _scheduler(config, job, repository, storage_executor)
 
-    scheduler.start()
-    scheduler.start()
-    jobs = scheduler.jobs
-    scheduler.shutdown()
-    scheduler.shutdown()
+    try:
+        scheduler.start()
+        scheduler.start()
+        jobs = scheduler.jobs
+        scheduler.shutdown()
+        scheduler.shutdown()
+    finally:
+        sdk_executor.shutdown()
+        await storage_executor.shutdown(None, timeout_seconds=1)
 
     assert len(jobs) == 1
     assert jobs[0].id == "limit-up-screen"
@@ -365,3 +481,105 @@ timezone = "Asia/Shanghai"
     config = CollectionConfig.from_toml(path)
 
     assert config.limit_up_screen == LimitUpScreenConfig(True, 16, 10, "Asia/Shanghai")
+
+
+@pytest.mark.asyncio
+async def test_shape_error_persists_failed_without_details(repository: DuckDbRepository) -> None:
+    today = date(2026, 9, 30)
+    gateway = ScriptedScreenGateway(
+        calendar=("20260929", "20260930"),
+        stock_day_error=DataShapeError("K-line frame for '000001.SZ' contains an invalid volume"),
+    )
+    job, sdk_executor, storage_executor = _job(gateway, repository)
+
+    try:
+        assert await job.run(today) == "failed"
+        assert repository.get_limit_up_screen_run(today) == ("failed", "Screen failed.")
+        assert repository.count_limit_up_screen_rows(today)["first_limits"] == 0
+    finally:
+        sdk_executor.shutdown()
+        await storage_executor.shutdown(None, timeout_seconds=1)
+
+
+@pytest.mark.asyncio
+async def test_type_error_persists_failed_without_details(repository: DuckDbRepository) -> None:
+    today = date(2026, 9, 30)
+    gateway = ScriptedScreenGateway(
+        calendar=("20260929", "20260930"),
+        membership_error=TypeError("membership code is not a string"),
+    )
+    job, sdk_executor, storage_executor = _job(gateway, repository)
+
+    try:
+        assert await job.run(today) == "failed"
+        assert repository.get_limit_up_screen_run(today) == ("failed", "Screen failed.")
+        assert repository.count_limit_up_screen_rows(today)["first_limits"] == 0
+    finally:
+        sdk_executor.shutdown()
+        await storage_executor.shutdown(None, timeout_seconds=1)
+
+
+@pytest.mark.asyncio
+async def test_sdk_timeout_degrades_executor_and_persists_failed(
+    repository: DuckDbRepository,
+) -> None:
+    today = date(2026, 9, 30)
+
+    class BlockingCalendarGateway(ScriptedScreenGateway):
+        def __init__(self) -> None:
+            super().__init__(calendar=("20260930",))
+            import threading
+
+            self.release = threading.Event()
+
+        def get_calendar(self, market: str, data_type: str) -> list[str]:
+            self.calendar_calls.append((market, data_type))
+            self.release.wait(timeout=1)
+            return list(self._calendar)
+
+    gateway = BlockingCalendarGateway()
+    job, sdk_executor, storage_executor = _job(gateway, repository, timeout_seconds=0.01)
+    try:
+        assert await job.run(today) == "failed"
+        assert sdk_executor.degraded is True
+        assert repository.get_limit_up_screen_run(today) == ("failed", "Screen failed.")
+        assert repository.count_limit_up_screen_rows(today)["first_limits"] == 0
+        from amazingdata_service.core.errors import SdkUnavailableError
+
+        with pytest.raises(SdkUnavailableError):
+            await sdk_executor.call("get_calendar", "SZ", "str")
+    finally:
+        gateway.release.set()
+        sdk_executor.shutdown()
+        await storage_executor.shutdown(None, timeout_seconds=1)
+
+
+@pytest.mark.asyncio
+async def test_failed_persist_logs_only_fixed_status(
+    repository: DuckDbRepository,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    today = date(2026, 9, 30)
+    secret = "secret-sdk-traceback-text"
+    gateway = ScriptedScreenGateway(
+        calendar=("20260929", "20260930"),
+        membership_error=RuntimeError(secret),
+    )
+    job, sdk_executor, storage_executor = _job(gateway, repository)
+
+    def fail_replace(*_args, **_kwargs) -> None:
+        raise OSError(secret)
+
+    repository.replace_limit_up_screen = fail_replace  # type: ignore[method-assign]
+    try:
+        with caplog.at_level("INFO"):
+            assert await job.run(today) == "failed"
+        assert repository.get_limit_up_screen_run(today) is None
+        rendered = "\n".join(caplog.messages)
+        assert "status=failed" in rendered
+        assert secret not in rendered
+        assert "OSError" not in rendered
+        assert "RuntimeError" not in rendered
+    finally:
+        sdk_executor.shutdown()
+        await storage_executor.shutdown(None, timeout_seconds=1)
