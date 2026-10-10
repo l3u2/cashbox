@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Any, Protocol
 
+from amazingdata_service.application.limit_up_screen import IndustryMembership, StockDay
 from amazingdata_service.core.time import exchange_local_datetime
 
 
@@ -82,3 +83,16 @@ class AmazingDataGateway(Protocol):
         periods: tuple[str, ...],
         emit: Callable[[MarketEvent], None],
     ) -> None: ...
+
+    def get_shenzhen_stock_codes(self) -> tuple[str, ...]: ...
+
+    def get_stock_days(
+        self,
+        codes: tuple[str, ...],
+        begin_date: date,
+        end_date: date,
+    ) -> tuple[StockDay, ...]: ...
+
+    def get_level2_memberships(self) -> tuple[IndustryMembership, ...]: ...
+
+    def get_security_names(self, codes: tuple[str, ...]) -> dict[str, str]: ...
