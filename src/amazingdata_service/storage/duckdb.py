@@ -7,18 +7,30 @@ import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, date, datetime, time
+from enum import Enum
 from pathlib import Path
 from typing import Self
 from uuid import uuid4
 
 import duckdb
 
+from amazingdata_service.application.limit_up_screen import ScreenResult
 from amazingdata_service.jobs.models import CollectionJob, CollectionRequest, JobStatus
 from amazingdata_service.sdk.ports import KlineRow
 from amazingdata_service.storage.parquet import KlinePeriod
 
 _GENERIC_FAILURE = "Collection failed."
+_SCREEN_FAILURE = "Screen failed."
 _ERROR_TYPE = re.compile(r"[A-Za-z_][A-Za-z0-9_.]{0,199}")
+
+
+class ScreenRunStatus(str, Enum):
+    """States a persisted limit-up screen run can occupy."""
+
+    SKIPPED = "skipped"
+    SUCCEEDED = "succeeded"
+    INCOMPLETE = "incomplete"
+    FAILED = "failed"
 
 
 class DuckDbRepository:
@@ -71,6 +83,217 @@ class DuckDbRepository:
                 )
                 """
             )
+            self._connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS limit_up_screen_runs (
+                    trade_date DATE PRIMARY KEY,
+                    status VARCHAR NOT NULL CHECK (status IN (
+                        'skipped', 'succeeded', 'incomplete', 'failed'
+                    )),
+                    winner_code VARCHAR,
+                    winner_name VARCHAR,
+                    first_limit_count BIGINT,
+                    pick_count BIGINT,
+                    error_summary VARCHAR,
+                    finished_at TIMESTAMPTZ
+                )
+                """
+            )
+            self._connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS limit_up_screen_industries (
+                    trade_date DATE NOT NULL,
+                    industry_code VARCHAR NOT NULL,
+                    industry_name VARCHAR NOT NULL,
+                    first_limit_count BIGINT NOT NULL,
+                    shenzhen_constituent_count BIGINT NOT NULL,
+                    ratio DOUBLE NOT NULL,
+                    PRIMARY KEY (trade_date, industry_code)
+                )
+                """
+            )
+            self._connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS limit_up_screen_first_limits (
+                    trade_date DATE NOT NULL,
+                    code VARCHAR NOT NULL,
+                    industry_code VARCHAR NOT NULL,
+                    close DOUBLE NOT NULL,
+                    limit_price DOUBLE NOT NULL,
+                    gain DOUBLE NOT NULL,
+                    PRIMARY KEY (trade_date, code, industry_code)
+                )
+                """
+            )
+            self._connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS limit_up_screen_picks (
+                    trade_date DATE NOT NULL,
+                    rank BIGINT NOT NULL,
+                    code VARCHAR NOT NULL,
+                    name VARCHAR,
+                    close DOUBLE NOT NULL,
+                    gain DOUBLE NOT NULL,
+                    PRIMARY KEY (trade_date, rank)
+                )
+                """
+            )
+
+    def replace_limit_up_screen(
+        self,
+        trade_date: date,
+        status: ScreenRunStatus,
+        result: ScreenResult | None,
+        error_summary: str | None,
+    ) -> None:
+        """Atomically replace one trading day's screen run and detail rows."""
+
+        persist_details = status in (ScreenRunStatus.SUCCEEDED, ScreenRunStatus.INCOMPLETE)
+        if persist_details and result is None:
+            raise ValueError("Screen result is required for succeeded or incomplete status")
+        stored_error = _SCREEN_FAILURE if status is ScreenRunStatus.FAILED else None
+        winner_code: str | None = None
+        winner_name: str | None = None
+        first_limit_count: int | None = None
+        pick_count: int | None = None
+        if persist_details and result is not None:
+            if result.winner is not None:
+                winner_code = result.winner.industry_code
+                winner_name = result.winner.industry_name
+            first_limit_count = len(result.first_limits)
+            pick_count = len(result.picks)
+
+        with self._transaction():
+            self._connection.execute(
+                "DELETE FROM limit_up_screen_picks WHERE trade_date = ?",
+                [trade_date],
+            )
+            self._connection.execute(
+                "DELETE FROM limit_up_screen_first_limits WHERE trade_date = ?",
+                [trade_date],
+            )
+            self._connection.execute(
+                "DELETE FROM limit_up_screen_industries WHERE trade_date = ?",
+                [trade_date],
+            )
+            self._connection.execute(
+                "DELETE FROM limit_up_screen_runs WHERE trade_date = ?",
+                [trade_date],
+            )
+            self._connection.execute(
+                """
+                INSERT INTO limit_up_screen_runs (
+                    trade_date, status, winner_code, winner_name,
+                    first_limit_count, pick_count, error_summary, finished_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    trade_date,
+                    status.value,
+                    winner_code,
+                    winner_name,
+                    first_limit_count,
+                    pick_count,
+                    stored_error,
+                    _utc_now(),
+                ],
+            )
+            if persist_details and result is not None:
+                industries = {
+                    industry.industry_code: industry
+                    for _first_limit, industry in result.first_limits
+                }
+                if result.winner is not None:
+                    industries.setdefault(result.winner.industry_code, result.winner)
+                for industry in industries.values():
+                    self._connection.execute(
+                        """
+                        INSERT INTO limit_up_screen_industries (
+                            trade_date, industry_code, industry_name,
+                            first_limit_count, shenzhen_constituent_count, ratio
+                        ) VALUES (?, ?, ?, ?, ?, ?)
+                        """,
+                        [
+                            trade_date,
+                            industry.industry_code,
+                            industry.industry_name,
+                            industry.first_limit_count,
+                            industry.shenzhen_constituent_count,
+                            industry.ratio,
+                        ],
+                    )
+                for first_limit, industry in result.first_limits:
+                    self._connection.execute(
+                        """
+                        INSERT INTO limit_up_screen_first_limits (
+                            trade_date, code, industry_code, close, limit_price, gain
+                        ) VALUES (?, ?, ?, ?, ?, ?)
+                        """,
+                        [
+                            trade_date,
+                            first_limit.code,
+                            industry.industry_code,
+                            first_limit.close,
+                            first_limit.limit_price,
+                            first_limit.gain,
+                        ],
+                    )
+                for pick in result.picks:
+                    self._connection.execute(
+                        """
+                        INSERT INTO limit_up_screen_picks (
+                            trade_date, rank, code, name, close, gain
+                        ) VALUES (?, ?, ?, ?, ?, ?)
+                        """,
+                        [
+                            trade_date,
+                            pick.rank,
+                            pick.code,
+                            pick.name,
+                            pick.close,
+                            pick.gain,
+                        ],
+                    )
+
+    def get_limit_up_screen_run(self, trade_date: date) -> tuple[str, str | None] | None:
+        """Return ``(status, error_summary)`` for a trade date, or ``None``."""
+
+        with self._lock:
+            self._require_open()
+            row = self._connection.execute(
+                """
+                SELECT status, error_summary
+                FROM limit_up_screen_runs
+                WHERE trade_date = ?
+                """,
+                [trade_date],
+            ).fetchone()
+        if row is None:
+            return None
+        return (row[0], row[1])
+
+    def count_limit_up_screen_rows(self, trade_date: date) -> dict[str, int]:
+        """Return detail-row counts for industries, first limits, and picks."""
+
+        with self._lock:
+            self._require_open()
+            industries = self._connection.execute(
+                "SELECT COUNT(*) FROM limit_up_screen_industries WHERE trade_date = ?",
+                [trade_date],
+            ).fetchone()
+            first_limits = self._connection.execute(
+                "SELECT COUNT(*) FROM limit_up_screen_first_limits WHERE trade_date = ?",
+                [trade_date],
+            ).fetchone()
+            picks = self._connection.execute(
+                "SELECT COUNT(*) FROM limit_up_screen_picks WHERE trade_date = ?",
+                [trade_date],
+            ).fetchone()
+        return {
+            "industries": int(industries[0]) if industries is not None else 0,
+            "first_limits": int(first_limits[0]) if first_limits is not None else 0,
+            "picks": int(picks[0]) if picks is not None else 0,
+        }
 
     def create_job(self, request: CollectionRequest) -> CollectionJob:
         """Persist a pending job with a UUID identifier."""
