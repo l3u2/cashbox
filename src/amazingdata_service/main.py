@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager
+from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError, ResponseValidationError
@@ -27,6 +29,8 @@ from amazingdata_service.core.errors import (
     SdkUpstreamError,
 )
 from amazingdata_service.core.storage_health import StorageComponent, StorageHealth
+from amazingdata_service.jobs.limit_up_scheduler import LimitUpScreenScheduler
+from amazingdata_service.jobs.limit_up_screen import LimitUpScreenJob
 from amazingdata_service.jobs.scheduler import CollectionScheduler
 from amazingdata_service.jobs.worker import CollectionWorker
 from amazingdata_service.sdk.executor import SerializedSdkExecutor
@@ -84,6 +88,7 @@ def create_app(
         repository: DuckDbRepository | None = None
         worker: CollectionWorker | None = None
         scheduler: CollectionScheduler | None = None
+        limit_up_scheduler: LimitUpScreenScheduler | None = None
         hub: RealtimeHub | None = None
         runner: SubscriptionRunner | None = None
         storage_executor: SerializedStorageExecutor | None = None
@@ -146,6 +151,20 @@ def create_app(
                 connected = status.logged_in
             except (SdkAuthenticationError, SdkUnavailableError, SdkUpstreamError, SdkTimeoutError):
                 pass
+            if collection_config.limit_up_screen.enabled and repository is not None:
+                screen_job = LimitUpScreenJob(
+                    configured_gateway,
+                    repository,
+                    batch_size=min(configured_settings.max_query_codes, 100),
+                )
+                limit_up_scheduler = LimitUpScreenScheduler(
+                    collection_config.limit_up_screen,
+                    screen_job,
+                    repository,
+                )
+                app.state.limit_up_screen_scheduler = limit_up_scheduler
+                limit_up_scheduler.start()
+                limit_up_scheduler.catch_up(datetime.now(ZoneInfo("Asia/Shanghai")))
             hub = RealtimeHub(realtime_config.client_queue_size)
             app.state.realtime_hub = hub
             app.state.realtime_runner = None
@@ -168,6 +187,8 @@ def create_app(
                     runner.stop()
                 if hub is not None:
                     hub.fail("The market data subscription is unavailable.")
+                if limit_up_scheduler is not None:
+                    limit_up_scheduler.shutdown()
                 if scheduler is not None:
                     scheduler.shutdown()
                 if worker is not None:
@@ -197,6 +218,7 @@ def create_app(
                 app.state.worker = None
                 app.state.collection_worker = None
                 app.state.collection_scheduler = None
+                app.state.limit_up_screen_scheduler = None
                 if storage_executor is not None:
                     await storage_executor.shutdown(
                         repository.close if repository is not None else None,
@@ -222,6 +244,7 @@ def create_app(
     app.state.worker = None
     app.state.collection_worker = None
     app.state.collection_scheduler = None
+    app.state.limit_up_screen_scheduler = None
     app.state.storage_executor = None
 
     @app.middleware("http")

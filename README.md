@@ -77,12 +77,18 @@ $ready.Content
 `AMAZINGDATA_COLLECTION_WORKER_STOP_TIMEOUT_SECONDS`。不要把 `.env`、私有 wheel、
 账户信息或 SDK 缓存提交到版本库。
 
-`config/collection.toml` 是严格 TOML 配置：只允许 `[schedule]` 与 `[realtime]` 表及
-示例文件列出的键，未知表或键会使启动失败。示例默认两个模式均为 `enabled = false`。
-启用定时采集前，必须显式填写 `enabled`、`hour`、`minute`、`timezone`、`codes`、
-`period`、`lookback_days` 和 `batch_size`；时区只能是 `Asia/Shanghai`，代码必须非空且
-不重复，周期和整数范围必须受支持。实时订阅也必须显式给出代码、周期和正的两项
-队列容量后才可启用。
+`config/collection.toml` 是严格 TOML 配置：只允许 `[schedule]`、`[realtime]` 与
+`[limit_up_screen]` 表及示例文件列出的键，未知表或键会使启动失败。示例默认三个模式
+均为 `enabled = false`。启用定时采集前，必须显式填写 `enabled`、`hour`、`minute`、
+`timezone`、`codes`、`period`、`lookback_days` 和 `batch_size`；时区只能是
+`Asia/Shanghai`，代码必须非空且不重复，周期和整数范围必须受支持。实时订阅也必须
+显式给出代码、周期和正的两项队列容量后才可启用。
+
+`[limit_up_screen]` 默认关闭。启用后必须为 `hour = 16`、`minute = 10`、
+`timezone = "Asia/Shanghai"`，并在每个深市交易日 16:10 于同一 FastAPI 进程内运行首板
+筛选（不另起进程）。行业接口使用 `data/sdk_cache` 作为 SDK 本地缓存路径；同一交易日
+重跑会覆盖当天四张结果表。SDK 超时进入 degraded 后需停止并重启进程，不能继续排队新的
+筛选工作。
 
 ## 本地持久化采集
 
