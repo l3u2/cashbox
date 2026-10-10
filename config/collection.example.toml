@@ -20,3 +20,11 @@ periods = []
 client_queue_size = 100
 # Bounded SDK-thread ingress, independent of each WebSocket client's queue.
 ingress_queue_size = 1000
+
+[limit_up_screen]
+# Keep disabled by default. When enabled, hour/minute/timezone must be exactly 16 / 10 /
+# Asia/Shanghai. The job runs on Shenzhen trading days only and is independent of [schedule].
+enabled = false
+hour = 16
+minute = 10
+timezone = "Asia/Shanghai"

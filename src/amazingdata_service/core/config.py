@@ -64,28 +64,40 @@ class KlineSchedule:
 
 
 @dataclass(frozen=True, slots=True)
+class LimitUpScreenConfig:
+    """Fixed close-time settings for the Shenzhen first-limit screen job."""
+
+    enabled: bool
+    hour: int
+    minute: int
+    timezone: str
+
+
+@dataclass(frozen=True, slots=True)
 class CollectionConfig:
     """Strict optional collection settings for realtime and scheduled work."""
 
     realtime: RealtimeConfig
     schedule: KlineSchedule
+    limit_up_screen: LimitUpScreenConfig
 
     @classmethod
     def from_toml(cls, path: Path) -> CollectionConfig:
-        """Load strict TOML settings, disabling both collection modes when absent."""
+        """Load strict TOML settings, disabling collection modes when absent."""
 
         if not path.exists():
-            return cls(_disabled_realtime(), _disabled_schedule())
+            return cls(_disabled_realtime(), _disabled_schedule(), _disabled_limit_up_screen())
         with path.open("rb") as config_file:
             document = tomllib.load(config_file)
         if not isinstance(document, Mapping):
             raise TypeError("collection configuration must be a TOML table")
-        unknown_keys = set(document) - {"realtime", "schedule"}
+        unknown_keys = set(document) - {"realtime", "schedule", "limit_up_screen"}
         if unknown_keys:
             raise ValueError("collection configuration contains unsupported tables")
         return cls(
             realtime=_parse_realtime(document.get("realtime")),
             schedule=_parse_schedule(document.get("schedule")),
+            limit_up_screen=_parse_limit_up_screen(document.get("limit_up_screen")),
         )
 
 
@@ -135,6 +147,35 @@ def _parse_realtime(table: Any) -> RealtimeConfig:
 
 def _disabled_schedule() -> KlineSchedule:
     return KlineSchedule(False, 18, 0, "Asia/Shanghai", (), "day", 1, 50)
+
+
+def _disabled_limit_up_screen() -> LimitUpScreenConfig:
+    return LimitUpScreenConfig(False, 16, 10, "Asia/Shanghai")
+
+
+def _parse_limit_up_screen(table: Any) -> LimitUpScreenConfig:
+    """Validate the optional ``[limit_up_screen]`` close-job settings."""
+
+    defaults = _disabled_limit_up_screen()
+    if table is None:
+        return defaults
+    if not isinstance(table, Mapping):
+        raise TypeError("limit_up_screen configuration must be a table")
+    allowed_keys = {"enabled", "hour", "minute", "timezone"}
+    unknown_keys = set(table) - allowed_keys
+    if unknown_keys:
+        raise ValueError("limit_up_screen configuration contains unsupported keys")
+    enabled = _require_boolean(table.get("enabled", False), "limit_up_screen enabled")
+    if not enabled:
+        return defaults
+    if allowed_keys - set(table):
+        raise ValueError("enabled limit_up_screen configuration requires all fields")
+    hour = _require_integer(table.get("hour"), "limit_up_screen hour", 0, 23)
+    minute = _require_integer(table.get("minute"), "limit_up_screen minute", 0, 59)
+    timezone = table.get("timezone")
+    if hour != 16 or minute != 10 or timezone != "Asia/Shanghai":
+        raise ValueError("limit_up_screen must use hour=16, minute=10, timezone=Asia/Shanghai")
+    return LimitUpScreenConfig(True, 16, 10, "Asia/Shanghai")
 
 
 def _parse_schedule(table: Any) -> KlineSchedule:
