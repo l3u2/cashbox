@@ -77,3 +77,21 @@ async def test_disabled_screen_does_not_create_scheduler(tmp_path) -> None:
     app = create_app(_settings_for(tmp_path, enabled=False), FakeGateway())
     async with app.router.lifespan_context(app):
         assert app.state.limit_up_screen_scheduler is None
+
+
+@pytest.mark.asyncio
+async def test_storage_initialize_failure_leaves_screen_scheduler_unset(
+    tmp_path, monkeypatch
+) -> None:
+    """Repository construction alone must not start the screen when initialize fails."""
+
+    from amazingdata_service.storage.duckdb import DuckDbRepository
+
+    def fail_initialize(self) -> None:
+        raise OSError("catalog initialize failed")
+
+    monkeypatch.setattr(DuckDbRepository, "initialize", fail_initialize)
+    app = create_app(_settings_for(tmp_path, enabled=True), FakeGateway())
+    async with app.router.lifespan_context(app):
+        assert app.state.limit_up_screen_scheduler is None
+        assert app.state.duckdb_ready is False

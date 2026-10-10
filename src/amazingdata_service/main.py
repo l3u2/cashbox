@@ -151,16 +151,18 @@ def create_app(
                 connected = status.logged_in
             except (SdkAuthenticationError, SdkUnavailableError, SdkUpstreamError, SdkTimeoutError):
                 pass
-            if collection_config.limit_up_screen.enabled and repository is not None:
+            # Only the successful storage path assigns app.state.repository; a failed
+            # initialize leaves the local variable set but must not start this job.
+            if collection_config.limit_up_screen.enabled and app.state.repository is not None:
                 screen_job = LimitUpScreenJob(
                     configured_gateway,
-                    repository,
+                    app.state.repository,
                     batch_size=min(configured_settings.max_query_codes, 100),
                 )
                 limit_up_scheduler = LimitUpScreenScheduler(
                     collection_config.limit_up_screen,
                     screen_job,
-                    repository,
+                    app.state.repository,
                 )
                 app.state.limit_up_screen_scheduler = limit_up_scheduler
                 limit_up_scheduler.start()
