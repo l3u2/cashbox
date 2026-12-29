@@ -33,6 +33,7 @@ from amazingdata_service.jobs.limit_up_scheduler import LimitUpScreenScheduler
 from amazingdata_service.jobs.limit_up_screen import LimitUpScreenJob
 from amazingdata_service.jobs.scheduler import CollectionScheduler
 from amazingdata_service.jobs.worker import CollectionWorker
+from amazingdata_service.notify.dingtalk import DingTalkNotifier
 from amazingdata_service.sdk.executor import SerializedSdkExecutor
 from amazingdata_service.sdk.ports import AmazingDataGateway
 from amazingdata_service.sdk.real import RealAmazingDataGateway
@@ -160,6 +161,7 @@ def create_app(
                     batch_size=min(configured_settings.max_query_codes, 100),
                     sdk_executor=executor,
                     storage_executor=storage_executor,
+                    notifier=DingTalkNotifier(configured_settings.dingtalk_webhook_url),
                 )
                 limit_up_scheduler = LimitUpScreenScheduler(
                     collection_config.limit_up_screen,
@@ -169,6 +171,7 @@ def create_app(
                 )
                 app.state.limit_up_screen_scheduler = limit_up_scheduler
                 limit_up_scheduler.start()
+                await limit_up_scheduler.replay_unsent()
                 await limit_up_scheduler.catch_up(datetime.now(ZoneInfo("Asia/Shanghai")))
             hub = RealtimeHub(realtime_config.client_queue_size)
             app.state.realtime_hub = hub

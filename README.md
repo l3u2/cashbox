@@ -73,8 +73,9 @@ $ready.Content
 `AMAZINGDATA_ENDPOINTS`、`AMAZINGDATA_SDK_TIMEOUT_SECONDS`、
 `AMAZINGDATA_MAX_QUERY_CODES`、`AMAZINGDATA_MAX_QUERY_DAYS`、
 `AMAZINGDATA_COLLECTION_CONFIG_PATH`、`AMAZINGDATA_DATA_ROOT`、
-`AMAZINGDATA_MAX_STORED_QUERY_ROWS` 和
-`AMAZINGDATA_COLLECTION_WORKER_STOP_TIMEOUT_SECONDS`。不要把 `.env`、私有 wheel、
+`AMAZINGDATA_MAX_STORED_QUERY_ROWS`、
+`AMAZINGDATA_COLLECTION_WORKER_STOP_TIMEOUT_SECONDS` 和
+`AMAZINGDATA_DINGTALK_WEBHOOK_URL`。钉钉地址留空则不推送。不要把 `.env`、私有 wheel、
 账户信息或 SDK 缓存提交到版本库。
 
 `config/collection.toml` 是严格 TOML 配置：只允许 `[schedule]`、`[realtime]` 与
@@ -176,6 +177,108 @@ SDK 调用超时或调用者取消等待而原生调用仍运行时，服务进�
 才串行尽力 logout，最长等待 SDK 超时配置与 1 秒中的较小值，然后关闭执行器。
 degraded 时跳过 logout。Python 无法终止卡住的原生调用：应用关闭不等待它，
 但解释器退出仍可能被原生执行线程阻塞，此时需要由操作者重启进程。
+
+## 个股一周上涨概率研究
+
+`scripts/predict_weekly_up.py` 用公开日线估计个股未来 N 个交易日（默认 5 日）
+收盘价高于当前收盘价的概率。它不调用 AmazingData、不下单，也不构成投资建议。
+
+```powershell
+# 默认同时运行单股模型和池化迁移模型；首次池化运行会下载约 100 只股票，可能数分钟
+.\.venv\Scripts\python.exe scripts\predict_weekly_up.py 先导智能
+
+# 只跑单股模型，速度快
+.\.venv\Scripts\python.exe scripts\predict_weekly_up.py 先导智能 --mode single
+
+# 只跑池化迁移模型，可扩大股票池
+.\.venv\Scripts\python.exe scripts\predict_weekly_up.py 先导智能 --mode pooled --universe-size 200
+
+# 使用自定义股票池文件（每行一个代码，可附名称）
+.\.venv\Scripts\python.exe scripts\predict_weekly_up.py 先导智能 --mode pooled --universe-file my_universe.txt
+
+# 代码查询、10 日周期、JSON 输出
+.\.venv\Scripts\python.exe scripts\predict_weekly_up.py 300450.SZ --horizon 10 --json
+
+# 强制刷新日线和股票池
+.\.venv\Scripts\python.exe scripts\predict_weekly_up.py 先导智能 --refresh --refresh-universe
+```
+
+数据来自雪球公开后复权日线和沪深 300 指数，缓存在 `data/research/bars/`，
+默认增量更新；名称解析使用东方财富公开联想接口。后复权价格始终为正，收益率与
+前复权一致，避免早期大额分红股票出现负价格。雪球公开接口当前只覆盖沪深股票，
+北交所会返回明确错误。
+
+模型使用 17 个因果价量/大盘特征：动量、均线偏离、RSI、波动率、量比、区间位置、
+MACD、大盘收益/波动、超额收益和 beta。单股模型是 L2 逻辑回归，从至少 750 个
+有效样本开始滚动验证，每次测试 20 个交易日，训练标签与测试块之间留 5 个交易日
+embargo；概率用样本外 Platt 校准，区间用 5 日连续块 bootstrap。
+
+池化模型从当前市值前 1000 只 A 股中取当前市值前 N 只（默认 100 只，目标股始终
+包含；`--universe-mode stratified` 可改用规模分层抽样），再加入 6 个横截面排名
+特征和 4 个市场宽度/离散度特征。它按日期滚动训练，
+每个测试块的训练标签必须在测试开始前结束，报告池化 AUC、日截面 AUC、目标股
+AUC、近 250 日 AUC 和高/低波动区间 AUC。最终目标股概率使用迁移模型：以 17 个
+基础特征训练目标股逻辑回归，并用池化基础模型的系数作为先验（`--prior-strength`，
+默认 50），再用迁移模型的样本外 logits 做 Platt 校准；同时报告池化基线概率。
+迁移模型区间使用按日期分块的聚类稳健协方差。只有点估计和区间下界都高于 60%，
+才标记为“样本外证据支持高于 60%”。
+
+注意：
+
+- 5 日标签重叠，独立样本约为行数的 1/5；单只股票约 10 年历史，统计功效有限。
+- 池化股票池是当前市值前 1000 只的分层样本，存在幸存者偏差；它不代表历史全市场。
+- 历史规律不保证未来；未计入交易成本、公告、涨跌停和流动性冲击。
+- 历史不足以做样本外验证时脚本会报错；`--min-train`/`--min-train-dates` 可降低
+  起步样本，但结论会更不可靠。
+- 退出码：`0` 表示主模型校准点估计 > 60%，`2` 表示未达到，`1` 表示数据或参数错误。
+
+
+## 个股主力资金持续流入筛选
+
+`scripts/screen_sustained_inflow.py` 扫描沪深 A 股腾讯财经公开资金流，筛出最近 N 个
+交易日中至少 M 天主力净流入为正的股票，并用多因子量化评分输出前 5 只候选。数据来自
+雪球公开股票池和腾讯财经资金流，不调用 AmazingData，不下单。
+
+```powershell
+# 全市场扫描并输出量化评分前 5 只（首次约 2-4 分钟；之后按股票缓存增量更新）
+.\.venv\Scripts\python.exe scripts\screen_sustained_inflow.py
+
+# 全部命中结果写入 CSV
+.\.venv\Scripts\python.exe scripts\screen_sustained_inflow.py --top 0 --csv out.csv
+
+# 只看市值前 50 只做快速验证
+.\.venv\Scripts\python.exe scripts\screen_sustained_inflow.py --limit 50
+
+# 传统口径排序（不启用量化过滤）
+.\.venv\Scripts\python.exe scripts\screen_sustained_inflow.py --rank intensity --top 20
+```
+
+口径与实现：
+
+- 大资金 = 腾讯财经 `mainNetIn`（主力 = 超大单 + 大单），与常见交易软件的“主力净流入”一致。
+- 基础判定 = 最近 7 个交易日中主力净流入为正的天数 ≥ 5，剔除最近 2 日收盘涨停、
+  流通市值 < 30 亿、上市不足 365 天的股票。
+- 默认 `--rank score` 量化过滤：5/10/20 日主力净流入均为正、20 日中 ≥12 日为正、
+  单日流入占 7 日流入 ≤50%、5 日涨幅 ≤10%、20 日涨幅 ≤25%。
+- 综合评分 = 资金占比（主力净流入/成交额）30% + 资金强度 25% + 持续性 20%
+  + 稳定性 15% + 低拥挤 10%；`--rank intensity|amount` 可切回传统排序。
+- 交易日历由全市场当天有数据的股票反推，收盘前运行会丢弃当日未完成数据。
+- 资金流缓存位于 `data/research/fund_flow_main/`，60 日量价缓存位于
+  `data/research/kline60/`，股票池缓存位于 `data/research/universe_all.csv`。
+- 退出码：`0` 表示有命中，`2` 表示没有命中，`1` 表示数据或参数错误。
+
+## 策略信号追踪与前瞻验证
+
+`scripts/strategy_tracker.py` 为所有策略提供统一的前瞻纸面跟踪（先登记信号、次日开盘
+入场、1/3/5/7/10 个交易日结算、固定基准对比），规范见 `docs/strategy-validation.md`。
+
+```powershell
+# 记录信号（同一策略同日不可覆盖）
+.\.venv\Scripts\python.exe scripts\strategy_tracker.py record --strategy-id main_inflow_quant --signal-date 2026-12-29 --data-cutoff 2026-12-28 --picks-file data/research/sustained_inflow_top5.csv --top 5
+
+# 每日结算并查看各策略成绩单（已注册 Windows 计划任务 CashboxStrategyTracker，周一至周五 15:30）
+.\.venv\Scripts\python.exe scripts\strategy_tracker.py daily
+```
 
 ## 验证
 

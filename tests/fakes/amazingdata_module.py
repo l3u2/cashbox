@@ -36,6 +36,7 @@ class FakeAmazingDataModule:
         self.industry_local_paths: list[str] = []
         self.universe_codes: list[str] | None = None
         self.stock_rows: list[dict[str, Any]] = []
+        self.stock_status_by_code = False
         self.industry_rows: list[dict[str, Any]] = []
         self.constituent_rows: list[dict[str, Any]] = []
         self.name_rows: list[dict[str, Any]] = []
@@ -198,7 +199,10 @@ class FakeInfoData:
                     "IS_SUSP_SEC": row.get("IS_SUSP_SEC", "0"),
                 }
             )
-        return pd.DataFrame(records)
+        frame = pd.DataFrame(records)
+        if self._module.stock_status_by_code:
+            return {code: frame[frame["MARKET_CODE"] == code] for code in code_list}
+        return frame
 
     def get_industry_base_info(
         self,

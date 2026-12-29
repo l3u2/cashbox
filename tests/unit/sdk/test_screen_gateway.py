@@ -111,6 +111,13 @@ def test_screen_gateway_normalizes_status_industry_and_names(settings_factory, t
     assert days[0].is_suspended is False
     assert days[0].name is None
 
+    module.stock_status_by_code = True
+    grouped = gateway.get_stock_days(("000001.SZ",), date(2026, 9, 29), date(2026, 9, 30))
+    assert len(grouped) == 1
+    assert grouped[0].code == "000001.SZ"
+    assert grouped[0].preclose == 10
+    assert grouped[0].limit_price == 11
+
     memberships = gateway.get_level2_memberships()
     assert len(memberships) == 1
     assert memberships[0].industry_name == "电池"

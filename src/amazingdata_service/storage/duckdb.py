@@ -14,7 +14,12 @@ from uuid import uuid4
 
 import duckdb
 
-from amazingdata_service.application.limit_up_screen import ScreenResult
+from amazingdata_service.application.limit_up_screen import (
+    FirstLimit,
+    IndustryRank,
+    Pick,
+    ScreenResult,
+)
 from amazingdata_service.jobs.models import CollectionJob, CollectionRequest, JobStatus
 from amazingdata_service.sdk.ports import KlineRow
 from amazingdata_service.storage.parquet import KlinePeriod
@@ -122,6 +127,17 @@ class DuckDbRepository:
                     limit_price DOUBLE NOT NULL,
                     gain DOUBLE NOT NULL,
                     PRIMARY KEY (trade_date, code, industry_code)
+                )
+                """
+            )
+            self._connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS dingtalk_notifications (
+                    trade_date DATE PRIMARY KEY,
+                    status VARCHAR NOT NULL CHECK (status IN ('pending', 'sent', 'failed')),
+                    attempts BIGINT NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+                    updated_at TIMESTAMPTZ,
+                    ever_sent BOOLEAN NOT NULL DEFAULT FALSE
                 )
                 """
             )
@@ -271,6 +287,134 @@ class DuckDbRepository:
         if row is None:
             return None
         return (row[0], row[1])
+
+    def mark_dingtalk_notification(self, trade_date: date, status: str) -> None:
+        """Insert or replace one day's outbound notification state."""
+
+        if status not in {"pending", "sent", "failed"}:
+            raise ValueError("notification status is unsupported")
+        with self._lock:
+            self._require_open()
+            self._connection.execute(
+                """
+                INSERT INTO dingtalk_notifications (
+                    trade_date, status, attempts, updated_at, ever_sent
+                )
+                VALUES (?, ?, 1, ?, ?)
+                ON CONFLICT (trade_date) DO UPDATE SET
+                    status = excluded.status,
+                    attempts = dingtalk_notifications.attempts + 1,
+                    updated_at = excluded.updated_at,
+                    ever_sent = dingtalk_notifications.ever_sent OR excluded.ever_sent
+                """,
+                [trade_date, status, _utc_now(), status == "sent"],
+            )
+
+    def get_dingtalk_notification(self, trade_date: date) -> str | None:
+        """Return the notification status for ``trade_date``, or ``None``."""
+
+        with self._lock:
+            self._require_open()
+            row = self._connection.execute(
+                "SELECT status FROM dingtalk_notifications WHERE trade_date = ?",
+                [trade_date],
+            ).fetchone()
+        if row is None:
+            return None
+        return str(row[0])
+
+    def dingtalk_notification_was_sent(self, trade_date: date) -> bool:
+        """Return whether this trade date has ever been delivered."""
+
+        with self._lock:
+            self._require_open()
+            row = self._connection.execute(
+                "SELECT ever_sent FROM dingtalk_notifications WHERE trade_date = ?",
+                [trade_date],
+            ).fetchone()
+        return bool(row and row[0])
+
+    def get_limit_up_screen_snapshot(
+        self, trade_date: date
+    ) -> tuple[ScreenRunStatus, ScreenResult | None] | None:
+        """Rebuild one stored screen so a failed notification can be resent."""
+
+        with self._lock:
+            self._require_open()
+            run = self._connection.execute(
+                """
+                SELECT status, winner_code, winner_name, first_limit_count, pick_count
+                FROM limit_up_screen_runs
+                WHERE trade_date = ?
+                """,
+                [trade_date],
+            ).fetchone()
+            if run is None:
+                return None
+            status = ScreenRunStatus(run[0])
+            if status not in (ScreenRunStatus.SUCCEEDED, ScreenRunStatus.INCOMPLETE):
+                return (status, None)
+            industry_rows = self._connection.execute(
+                """
+                SELECT industry_code, industry_name, first_limit_count,
+                       shenzhen_constituent_count, ratio
+                FROM limit_up_screen_industries
+                WHERE trade_date = ?
+                """,
+                [trade_date],
+            ).fetchall()
+            first_rows = self._connection.execute(
+                """
+                SELECT code, industry_code, close, limit_price, gain
+                FROM limit_up_screen_first_limits
+                WHERE trade_date = ?
+                """,
+                [trade_date],
+            ).fetchall()
+            pick_rows = self._connection.execute(
+                """
+                SELECT rank, code, name, close, gain
+                FROM limit_up_screen_picks
+                WHERE trade_date = ?
+                ORDER BY rank
+                """,
+                [trade_date],
+            ).fetchall()
+        industries = {
+            row[0]: IndustryRank(row[0], row[1], int(row[2]), int(row[3]), float(row[4]))
+            for row in industry_rows
+        }
+        winner = industries.get(run[1]) if run[1] is not None else None
+        first_limits = tuple(
+            (
+                FirstLimit(row[0], float(row[2]), float(row[3]), float(row[4])),
+                industries[row[1]],
+            )
+            for row in first_rows
+            if row[1] in industries
+        )
+        picks = tuple(
+            Pick(row[1], row[2], float(row[3]), float(row[4]), int(row[0])) for row in pick_rows
+        )
+        return (
+            status,
+            ScreenResult(winner=winner, first_limits=first_limits, picks=picks, status=status.value),
+        )
+
+    def list_unsent_dingtalk_notifications(self) -> tuple[date, ...]:
+        """Return trade dates whose notification is still pending or failed."""
+
+        with self._lock:
+            self._require_open()
+            rows = self._connection.execute(
+                """
+                SELECT trade_date
+                FROM dingtalk_notifications
+                WHERE status IN ('pending', 'failed')
+                ORDER BY trade_date
+                """
+            ).fetchall()
+        return tuple(row[0] for row in rows)
 
     def get_limit_up_screen_first_limit_count(self, trade_date: date) -> int | None:
         """Return the stored distinct first-limit stock count, or ``None``."""

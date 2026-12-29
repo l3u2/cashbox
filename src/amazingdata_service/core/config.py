@@ -269,3 +269,4 @@ class Settings(BaseSettings):
     data_root: str = "data"
     max_stored_query_rows: int = Field(default=10_000, gt=0)
     collection_worker_stop_timeout_seconds: float = Field(default=1.0, gt=0)
+    dingtalk_webhook_url: str = ""

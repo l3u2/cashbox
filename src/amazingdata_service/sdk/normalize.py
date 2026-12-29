@@ -26,6 +26,8 @@ def normalize_kline_frames(frames: Mapping[str, pd.DataFrame], period: str) -> l
 
     rows: list[KlineRow] = []
     for code, frame in frames.items():
+        if frame is None or not hasattr(frame, "columns"):
+            continue
         missing = [column for column in _NUMERIC_COLUMNS if column not in frame.columns]
         if missing:
             raise DataShapeError(

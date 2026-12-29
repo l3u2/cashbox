@@ -105,6 +105,11 @@ class LimitUpScreenScheduler:
             return
         await self._job.run(trade_date)
 
+    async def replay_unsent(self) -> None:
+        """Ask the job to resend notifications left pending or failed."""
+
+        await self._job.replay_unsent()
+
     async def _run_scheduled(self) -> None:
         current = self._clock()
         if current.tzinfo is None:

@@ -10,3 +10,6 @@ __pycache__/
 *.py[cod]
 *.egg-info/
 AmazingData开发手册.pdf
+
+.idea/
+config/collection.toml

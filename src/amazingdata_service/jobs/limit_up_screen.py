@@ -14,6 +14,7 @@ from amazingdata_service.application.limit_up_screen import (
     StockDay,
     build_screen,
 )
+from amazingdata_service.notify.dingtalk import format_screen_message
 from amazingdata_service.sdk.executor import SerializedSdkExecutor
 from amazingdata_service.storage.duckdb import DuckDbRepository, ScreenRunStatus
 from amazingdata_service.storage.executor import SerializedStorageExecutor
@@ -51,6 +52,7 @@ class LimitUpScreenJob:
         batch_size: int,
         sdk_executor: SerializedSdkExecutor,
         storage_executor: SerializedStorageExecutor,
+        notifier: object | None = None,
         logger: logging.Logger | None = None,
     ) -> None:
         if batch_size < 1:
@@ -60,6 +62,7 @@ class LimitUpScreenJob:
         self._batch_size = batch_size
         self._sdk_executor = sdk_executor
         self._storage_executor = storage_executor
+        self._notifier = notifier
         self._logger = logger or _LOGGER
 
     async def is_shenzhen_trading_day(self, trade_date: date) -> bool:
@@ -77,12 +80,14 @@ class LimitUpScreenJob:
             if trade_date not in trading_dates:
                 await self._persist(trade_date, ScreenRunStatus.SKIPPED, None)
                 self._log_fixed_status(trade_date, "skipped")
+                await self._notify(trade_date, ScreenRunStatus.SKIPPED, None)
                 return ScreenRunStatus.SKIPPED.value
 
             previous = _previous_trading_date(trading_dates, trade_date)
             if previous is None:
                 await self._persist(trade_date, ScreenRunStatus.FAILED, None)
                 self._log_fixed_status(trade_date, "failed")
+                await self._notify(trade_date, ScreenRunStatus.FAILED, None)
                 return ScreenRunStatus.FAILED.value
 
             codes = await self._sdk_call("get_shenzhen_stock_codes")
@@ -108,6 +113,7 @@ class LimitUpScreenJob:
             )
             await self._persist(trade_date, status, result)
             self._log_fixed_status(trade_date, status.value, result)
+            await self._notify(trade_date, status, result)
             return status.value
         except Exception:  # noqa: BLE001 - source, calc, and persist share one failure row.
             await self._record_failure(trade_date)
@@ -155,6 +161,69 @@ class LimitUpScreenJob:
             self._log_fixed_status(trade_date, "failed")
             return
         self._log_fixed_status(trade_date, "failed")
+        await self._notify(trade_date, ScreenRunStatus.FAILED, None)
+
+    async def _notify(
+        self,
+        trade_date: date,
+        status: ScreenRunStatus,
+        result: ScreenResult | None,
+    ) -> None:
+        if self._notifier is None or not getattr(self._notifier, "enabled", True):
+            return
+        ever_sent = await self._storage_executor.call(
+            "duckdb",
+            self._repository.dingtalk_notification_was_sent,
+            trade_date,
+        )
+        text = format_screen_message(trade_date, status, result, updated=bool(ever_sent))
+        if text is None:
+            return
+        try:
+            await self._storage_executor.call(
+                "duckdb",
+                self._repository.mark_dingtalk_notification,
+                trade_date,
+                "pending",
+            )
+            self._notifier.send(text)
+        except Exception:  # noqa: BLE001 - delivery failure must not change the screen result.
+            self._logger.info("dingtalk notification failed trade_date=%s", trade_date.isoformat())
+            try:
+                await self._storage_executor.call(
+                    "duckdb",
+                    self._repository.mark_dingtalk_notification,
+                    trade_date,
+                    "failed",
+                )
+            except Exception:  # noqa: BLE001 - status write failure stays in the log line above.
+                return
+            return
+        await self._storage_executor.call(
+            "duckdb",
+            self._repository.mark_dingtalk_notification,
+            trade_date,
+            "sent",
+        )
+
+    async def replay_unsent(self) -> None:
+        """Resend stored pending or failed notifications without rerunning the screen."""
+
+        if self._notifier is None or not getattr(self._notifier, "enabled", True):
+            return
+        pending = await self._storage_executor.call(
+            "duckdb",
+            self._repository.list_unsent_dingtalk_notifications,
+        )
+        for trade_date in pending:
+            snapshot = await self._storage_executor.call(
+                "duckdb",
+                self._repository.get_limit_up_screen_snapshot,
+                trade_date,
+            )
+            if snapshot is None:
+                continue
+            await self._notify(trade_date, snapshot[0], snapshot[1])
 
     def _log_fixed_status(
         self,

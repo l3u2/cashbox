@@ -516,6 +516,11 @@ def _call_without_arguments(method: Callable[..., Any]) -> Any:
 
 
 def _as_records(value: Any) -> list[dict[str, Any]]:
+    if isinstance(value, Mapping) and not hasattr(value, "to_dict"):
+        records: list[dict[str, Any]] = []
+        for item in value.values():
+            records.extend(_as_records(item))
+        return records
     if hasattr(value, "to_dict"):
         records = value.to_dict(orient="records")
     else:
