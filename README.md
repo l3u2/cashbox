@@ -267,6 +267,29 @@ AUC、近 250 日 AUC 和高/低波动区间 AUC。最终目标股概率使用�
   `data/research/kline60/`，股票池缓存位于 `data/research/universe_all.csv`。
 - 退出码：`0` 表示有命中，`2` 表示没有命中，`1` 表示数据或参数错误。
 
+## 经典量化策略池
+
+`scripts/run_classic_strategies.py` 扫描沪深 A 股日线，按 5 个公开经典规则各输出前 5 只，
+并可登记到前瞻验证账本：
+
+| strategy_id | 规则 |
+|---|---|
+| `momentum_60d` | 60 日动量（跳过最近 5 日）> 0 且收盘 > MA20 |
+| `reversal_5d` | 5 日跌幅最大、收盘 > MA60、当日未跌停 |
+| `low_vol_60d` | 20 日年化波动率最低、收盘 > MA60 |
+| `volume_breakout_20d` | 收盘创 20 日新高、量比(5/20) ≥ 1.5、当日涨幅 0~9.5% |
+| `ma_trend_20d` | MA5>MA10>MA20>MA60 多头排列、20 日涨幅 0~25% |
+
+```powershell
+# 全市场扫描并登记信号（首次下载约 3600 只日线，几分钟）
+.\.venv\Scripts\python.exe scripts\run_classic_strategies.py --record --signal-date 2026-12-29
+
+# 快速验证（市值前 100 只，不联网）
+.\.venv\Scripts\python.exe scripts\run_classic_strategies.py --limit 100 --no-fetch
+```
+
+日线缓存在 `data/research/bars_sina/`，选股结果写入 `data/research/classic_picks/`。
+
 ## 策略信号追踪与前瞻验证
 
 `scripts/strategy_tracker.py` 为所有策略提供统一的前瞻纸面跟踪（先登记信号、次日开盘
